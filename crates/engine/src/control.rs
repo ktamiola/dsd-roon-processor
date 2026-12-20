@@ -154,32 +154,37 @@ fn status(shared: &Arc<Shared>) -> Value {
     let fs_in = m.fs_in.load(Ordering::Relaxed);
     let out_rate = m.out_rate.load(Ordering::Relaxed);
     let shift = m.rate_shift.load(Ordering::Relaxed);
-    let busy_pm: Vec<u32> = m
-        .busy_permille
+    let busy_ppm: Vec<u32> = m
+        .busy_ppm
         .iter()
         .map(|b| b.load(Ordering::Relaxed))
         .collect();
-    let busy: Vec<u32> = busy_pm.iter().map(|b| b / 10).collect();
+    // Busy percentages with 0.1 % resolution.
+    let busy: Vec<f64> = busy_ppm
+        .iter()
+        .map(|&b| (b as f64 / 1000.0).round() / 10.0)
+        .collect();
     // Processing speed: how many times faster than realtime each pipelined
-    // stage runs (1000 / busy permille), bounded by the slowest stage.
-    // Equivalent of Roon's own "Processing speed: Nx". Capped at 99.9.
-    let speed_of = |pm: u32| -> f64 {
-        if pm == 0 {
-            99.9
+    // stage runs (1e6 / busy ppm), bounded by the slowest stage. Equivalent
+    // of Roon's own "Processing speed: Nx". Capped at 999.9.
+    let speed_of = |ppm: u32| -> f64 {
+        let s = if ppm == 0 {
+            999.9
         } else {
-            (1000.0 / pm as f64).min(99.9)
-        }
+            (1e6 / ppm as f64).min(999.9)
+        };
+        (s * 10.0).round() / 10.0
     };
     let running = state == crate::metrics::EngineState::Running;
     let stage_speed = json!({
-        "front_l": speed_of(busy_pm[0]),
-        "front_r": speed_of(busy_pm[1]),
-        "back_l": speed_of(busy_pm[2]),
-        "back_r": speed_of(busy_pm[3]),
+        "front_l": speed_of(busy_ppm[0]),
+        "front_r": speed_of(busy_ppm[1]),
+        "back_l": speed_of(busy_ppm[2]),
+        "back_r": speed_of(busy_ppm[3]),
     });
     let processing_speed = if running {
-        let max_pm = busy_pm[..4].iter().copied().max().unwrap_or(0);
-        Value::from((speed_of(max_pm) * 10.0).round() / 10.0)
+        let max_ppm = busy_ppm[..4].iter().copied().max().unwrap_or(0);
+        Value::from(speed_of(max_ppm))
     } else {
         Value::Null
     };

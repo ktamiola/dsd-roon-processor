@@ -39,7 +39,6 @@ pub struct GroupedResampler {
     g: usize,
     /// Uniform padded rows per group (t + max lane offset).
     rows: usize,
-    ngroups: usize,
     /// coeff[(group * rows + row) * 8 + lane], 64-byte aligned rows.
     coeff: AlignedRows,
     /// Input index of row 0 relative to the period's first input.
@@ -94,7 +93,6 @@ impl GroupedResampler {
             p_in,
             g,
             rows,
-            ngroups,
             coeff,
             base_off,
             need_off,

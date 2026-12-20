@@ -26,6 +26,10 @@ use std::path::Path;
 pub const MAX_ORDER: usize = 12;
 pub const MAX_SECTIONS: usize = (MAX_ORDER + 1) / 2;
 
+/// Default for the hand-scheduled EF asm block (DSD_EF_ASM overrides);
+/// chosen by measurement on the Zen 4 server.
+const EF_ASM_DEFAULT: bool = false;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct NtfCoeffs {
     pub fs: u32,
@@ -136,6 +140,9 @@ pub struct ErrorFeedbackSdm {
     /// Partial byte accumulator (bits MSB-first).
     acc: u8,
     acc_bits: u8,
+    /// Use the hand-scheduled asm block (byte-identical; x86-64 AVX-512).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    use_asm: bool,
 }
 
 impl ErrorFeedbackSdm {
@@ -146,8 +153,9 @@ impl ErrorFeedbackSdm {
         anyhow::ensure!(c.sections.len() <= MAX_SECTIONS, "too many sections");
         let mut sec = [[0.0; 4]; MAX_SECTIONS];
         sec[..c.sections.len()].copy_from_slice(&c.sections);
+        let nsec = c.sections.len();
         Ok(Self {
-            nsec: c.sections.len(),
+            nsec,
             sec,
             s1: [0.0; MAX_SECTIONS],
             s2: [0.0; MAX_SECTIONS],
@@ -157,7 +165,17 @@ impl ErrorFeedbackSdm {
             metrics: SdmMetrics::default(),
             acc: 0,
             acc_bits: 0,
+            use_asm: crate::simd::simd_enabled()
+                && (3..=5).contains(&nsec)
+                && std::env::var("DSD_EF_ASM").map(|v| v == "1").unwrap_or(EF_ASM_DEFAULT),
         })
+    }
+
+    /// Test/bench support: force the asm block kernel on or off
+    /// (byte-identical either way; on requires AVX-512).
+    #[doc(hidden)]
+    pub fn force_asm(&mut self, on: bool) {
+        self.use_asm = on && crate::simd::have_avx512() && (3..=5).contains(&self.nsec);
     }
 
     pub fn max_input(&self) -> f64 {
@@ -305,31 +323,64 @@ impl ErrorFeedbackSdm {
             idx += 1;
         }
         // Whole bytes.
+        #[cfg(target_arch = "x86_64")]
+        let use_asm = self.use_asm;
+        let mut limited_tmp = [0.0f64; 8];
         while idx + 8 <= n {
             let blk: &[f64; 8] = input[idx..idx + 8].try_into().unwrap();
             let mut peak = 0.0f64;
             for &x in blk.iter() {
                 peak = peak.max(x.abs());
             }
-            let mut byte = 0u8;
-            if peak <= max_input {
-                for &u in blk.iter() {
-                    let bit =
-                        ef_step_local::<N>(&sec, &mut s1, &mut s2, &mut s_sum, u, clamp_y, &mut metrics, &mut consecutive);
-                    byte = (byte << 1) | bit as u8;
-                }
+            // Limiter (reference order: clamp before stepping).
+            let ublk: &[f64; 8] = if peak <= max_input {
+                blk
             } else {
-                for &x in blk.iter() {
-                    let u = if x.abs() > max_input {
+                for (t, &x) in limited_tmp.iter_mut().zip(blk.iter()) {
+                    *t = if x.abs() > max_input {
                         metrics.limited += 1;
                         x.clamp(-max_input, max_input)
                     } else {
                         x
                     };
-                    let bit =
-                        ef_step_local::<N>(&sec, &mut s1, &mut s2, &mut s_sum, u, clamp_y, &mut metrics, &mut consecutive);
-                    byte = (byte << 1) | bit as u8;
                 }
+                &limited_tmp
+            };
+            #[cfg(target_arch = "x86_64")]
+            if use_asm {
+                // Snapshot, run the asm block, redo exactly on overload.
+                let (ss1, ss2, ssum) = (s1, s2, s_sum);
+                let (byte, maxy) = unsafe {
+                    match N {
+                        3 => crate::simd::sdm_asm::ef_block8_n3(
+                            sec.as_ptr() as *const f64, s1.as_mut_ptr(), s2.as_mut_ptr(), &mut s_sum, ublk.as_ptr()),
+                        4 => crate::simd::sdm_asm::ef_block8_n4(
+                            sec.as_ptr() as *const f64, s1.as_mut_ptr(), s2.as_mut_ptr(), &mut s_sum, ublk.as_ptr()),
+                        _ => crate::simd::sdm_asm::ef_block8_n5(
+                            sec.as_ptr() as *const f64, s1.as_mut_ptr(), s2.as_mut_ptr(), &mut s_sum, ublk.as_ptr()),
+                    }
+                };
+                if maxy > clamp_y {
+                    (s1, s2, s_sum) = (ss1, ss2, ssum);
+                    let mut b = 0u8;
+                    for &u in ublk.iter() {
+                        let bit = ef_step_local::<N>(
+                            &sec, &mut s1, &mut s2, &mut s_sum, u, clamp_y, &mut metrics, &mut consecutive);
+                        b = (b << 1) | bit as u8;
+                    }
+                    bytes.push(b);
+                } else {
+                    consecutive = 0;
+                    bytes.push(byte);
+                }
+                idx += 8;
+                continue;
+            }
+            let mut byte = 0u8;
+            for &u in ublk.iter() {
+                let bit =
+                    ef_step_local::<N>(&sec, &mut s1, &mut s2, &mut s_sum, u, clamp_y, &mut metrics, &mut consecutive);
+                byte = (byte << 1) | bit as u8;
             }
             bytes.push(byte);
             idx += 8;

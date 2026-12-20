@@ -40,6 +40,9 @@ pub struct TpdfDither {
     e1: f64,
     e2: f64,
     scale: f64,
+    /// 1/scale: exact (scale is a power of two), so multiplying is
+    /// bit-identical to the former division but off the critical path faster.
+    inv_scale: f64,
     max_level: f64,
     shaped: bool,
 }
@@ -53,6 +56,7 @@ impl TpdfDither {
             e1: 0.0,
             e2: 0.0,
             scale,
+            inv_scale: 1.0 / scale,
             max_level: scale - 1.0,
             shaped,
         }
@@ -65,7 +69,7 @@ impl TpdfDither {
         let w = if self.shaped { x + 2.0 * self.e1 - self.e2 } else { x };
         let d = self.rng.uniform() + self.rng.uniform() - 1.0; // TPDF +-1 LSB
         let lvl = (w * self.scale + d).round().clamp(-self.scale, self.max_level);
-        let y = lvl / self.scale;
+        let y = lvl * self.inv_scale;
         self.e2 = self.e1;
         self.e1 = w - y;
         y

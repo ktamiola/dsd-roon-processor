@@ -17,6 +17,8 @@ pub mod fir512;
 #[cfg(target_arch = "x86_64")]
 pub mod hb512;
 #[cfg(target_arch = "x86_64")]
+pub mod sdm_asm;
+#[cfg(target_arch = "x86_64")]
 pub mod trellis512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

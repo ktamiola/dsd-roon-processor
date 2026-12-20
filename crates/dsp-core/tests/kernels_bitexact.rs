@@ -153,6 +153,40 @@ fn ef_block_path_matches_reference() {
     }
 }
 
+/// The hand-scheduled EF asm block must match the original per-sample loop
+/// bit for bit, including the limiter, overload and reset bookkeeping.
+#[test]
+fn ef_asm_block_matches_reference() {
+    if !dsp_core::simd::have_avx512() {
+        eprintln!("skipped: no AVX-512 on this machine");
+        return;
+    }
+    let def = order7_def(); // 4 sections; crfb5/crfb9 cover 3/5 in gates
+    for (amp, max_in) in [(0.3, 0.469), (0.45, 0.469), (1.4, 2.5)] {
+        let mut def = def.clone();
+        def.max_input = max_in;
+        let mut a = ErrorFeedbackSdm::new(&def, dsp_core::rates::DSD64).unwrap();
+        a.force_asm(true);
+        let mut b = ErrorFeedbackSdm::new(&def, dsp_core::rates::DSD64).unwrap();
+        let mut seed = 99u64;
+        let (mut ba, mut bb) = (Vec::new(), Vec::new());
+        for &chunk in chunk_pattern().iter().cycle().take(60) {
+            let input: Vec<f64> = (0..chunk)
+                .map(|i| {
+                    let tone = amp * (2.0 * std::f64::consts::PI * 997.0 * i as f64 / 2_822_400.0).sin();
+                    tone + 0.05 * lcg(&mut seed)
+                })
+                .collect();
+            a.process(&input, &mut ba);
+            b.process_scalar_reference(&input, &mut bb);
+        }
+        assert_eq!(ba, bb, "EF asm block diverged (amp {amp})");
+        assert_eq!(a.metrics.overloads, b.metrics.overloads, "overloads");
+        assert_eq!(a.metrics.resets, b.metrics.resets, "resets");
+        assert_eq!(a.metrics.limited, b.metrics.limited, "limited");
+    }
+}
+
 /// The AVX-512 trellis v2 kernel must match the scalar v2 reference bit for
 /// bit: output bytes and the full core state (costs, histories, sections).
 #[test]

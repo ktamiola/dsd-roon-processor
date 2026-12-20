@@ -43,8 +43,10 @@ pub struct Metrics {
     pub rate_shift: AtomicI64,
     /// Queued audio (DAC buffer + output rings) in DAC frames.
     pub queued_frames: AtomicI64,
-    /// Busy per-mille per pinned thread (EMA), indexed [workerL, workerR, sdmL, sdmR, output].
-    pub busy_permille: [AtomicU32; 5],
+    /// Busy parts-per-million per pinned thread (EMA), indexed
+    /// [workerL, workerR, sdmL, sdmR, output]. PPM so that processing-speed
+    /// factors stay meaningful up to ~1000x realtime.
+    pub busy_ppm: [AtomicU32; 5],
     pub sessions: AtomicU64,
     /// Headroom applied for the active room profile, dB*100.
     pub headroom_cdb: AtomicI64,
@@ -135,7 +137,7 @@ pub struct BusyMeter {
     slot: usize,
     busy_ns: u64,
     window_start: std::time::Instant,
-    ema_permille: f64,
+    ema_frac: f64,
 }
 
 impl BusyMeter {
@@ -144,7 +146,7 @@ impl BusyMeter {
             slot,
             busy_ns: 0,
             window_start: std::time::Instant::now(),
-            ema_permille: 0.0,
+            ema_frac: 0.0,
         }
     }
 
@@ -156,8 +158,8 @@ impl BusyMeter {
         let elapsed = self.window_start.elapsed();
         if elapsed.as_millis() >= 500 {
             let frac = self.busy_ns as f64 / elapsed.as_nanos() as f64;
-            self.ema_permille = 0.6 * self.ema_permille + 0.4 * (frac * 1000.0);
-            metrics.busy_permille[self.slot].store(self.ema_permille as u32, Ordering::Relaxed);
+            self.ema_frac = 0.6 * self.ema_frac + 0.4 * frac;
+            metrics.busy_ppm[self.slot].store((self.ema_frac * 1e6) as u32, Ordering::Relaxed);
             self.busy_ns = 0;
             self.window_start = std::time::Instant::now();
         }

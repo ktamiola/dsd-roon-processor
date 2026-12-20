@@ -205,16 +205,20 @@ fn main() -> anyhow::Result<()> {
                 let mut cl = OfflineChannel::new(&cfg, 0)?;
                 let mut cr = OfflineChannel::new(&cfg, 1)?;
                 let (mut bl, mut br) = (Vec::new(), Vec::new());
-                cl.run_dsd(&l, &mut bl);
-                cr.run_dsd(&r, &mut br);
+                std::thread::scope(|s| {
+                    s.spawn(|| cl.run_dsd(&l, &mut bl));
+                    s.spawn(|| cr.run_dsd(&r, &mut br));
+                });
                 let n = bl.len().min(br.len());
                 dsf::write_dsf(&output, cfg.out_rate(), &bl[..n], &br[..n])?;
             } else {
                 let mut cl = OfflineChannel::new(&cfg, 0)?;
                 let mut cr = OfflineChannel::new(&cfg, 1)?;
                 let (mut ol, mut or) = (Vec::new(), Vec::new());
-                cl.run_pcm(&l, &mut ol);
-                cr.run_pcm(&r, &mut or);
+                std::thread::scope(|s| {
+                    s.spawn(|| cl.run_pcm(&l, &mut ol));
+                    s.spawn(|| cr.run_pcm(&r, &mut or));
+                });
                 let spec = hound::WavSpec {
                     channels: 2,
                     sample_rate: cfg.out_rate(),
@@ -231,7 +235,7 @@ fn main() -> anyhow::Result<()> {
             let dt = t0.elapsed().as_secs_f64();
             let audio_s = l.len() as f64 / fs as f64;
             eprintln!(
-                "rendered {:.1}s in {:.1}s ({:.1}x realtime, both channels serial)",
+                "rendered {:.1}s in {:.1}s ({:.1}x realtime, channels in parallel)",
                 audio_s,
                 dt,
                 audio_s / dt

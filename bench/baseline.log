@@ -1,0 +1,76 @@
+=== bench matrix -> ~/dsd-bench/baseline (kernels=auto, perf=1, snr=1)
+engine busy (running); waiting (1/17280)...
+engine busy (running); waiting (25/17280)...
+engine busy (running); waiting (49/17280)...
+engine busy (running); waiting (73/17280)...
+engine busy (running); waiting (97/17280)...
+engine busy (running); waiting (121/17280)...
+engine busy (running); waiting (145/17280)...
+engine busy (running); waiting (169/17280)...
+[pcm-44k-apomp] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/pcm-44k-apomp.json --rate 44100 --mode pcm --filter apodizing-mp
+[pcm-44k-apomp] ok
+[pcm-96k-apomp] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/pcm-96k-apomp.json --rate 96000 --mode pcm --filter apodizing-mp
+[pcm-96k-apomp] ok
+[dsd128-44k-sinc-crfb7] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/dsd128-44k-sinc-crfb7.json --rate 44100 --mode dsd128 --filter sinc-long-lp --modulator crfb7
+[dsd128-44k-sinc-crfb7] ok
+[dsd128-44k-apomp-crfb9] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/dsd128-44k-apomp-crfb9.json --rate 44100 --mode dsd128 --filter apodizing-mp --modulator crfb9
+[dsd128-44k-apomp-crfb9] ok
+[dsd128-48k-sinc-crfb7] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/dsd128-48k-sinc-crfb7.json --rate 48000 --mode dsd128 --filter sinc-long-lp --modulator crfb7
+[dsd128-48k-sinc-crfb7] ok
+[dsd128-352k8-sinc-crfb7] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/dsd128-352k8-sinc-crfb7.json --rate 352800 --mode dsd128 --filter sinc-long-lp --modulator crfb7
+[dsd128-352k8-sinc-crfb7] ok
+[dsd64-44k-sinc-crfb7] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/dsd64-44k-sinc-crfb7.json --rate 44100 --mode dsd64 --filter sinc-long-lp --modulator crfb7
+[dsd64-44k-sinc-crfb7] ok
+[dsd128-44k-sinc-trellis7-m4] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/dsd128-44k-sinc-trellis7-m4.json --rate 44100 --mode dsd128 --filter sinc-long-lp --modulator trellis7-m4 --repeat 3
+[dsd128-44k-sinc-trellis7-m4] ok
+[dsd128-44k-sinc-trellis7-m16] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/dsd128-44k-sinc-trellis7-m16.json --rate 44100 --mode dsd128 --filter sinc-long-lp --modulator trellis7-m16 --repeat 3
+[dsd128-44k-sinc-trellis7-m16] ok
+[pcm-44k-apomp-rcfir] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/pcm-44k-apomp-rcfir.json --rate 44100 --mode pcm --filter apodizing-mp --rc /etc/dsd-engine/filters/demo-fir
+[pcm-44k-apomp-rcfir] ok
+[dsd128-44k-sinc-crfb7-silence] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/dsd128-44k-sinc-crfb7-silence.json --rate 44100 --mode dsd128 --filter sinc-long-lp --modulator crfb7 --signal silence
+[dsd128-44k-sinc-crfb7-silence] ok
+=== SNR matrix
+[snr-crfb5-dsd64-lvl-6] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator crfb5 --modulator-dir ~/dsd-roon-processor/modulators --level-db -6 --seconds 4
+[snr-crfb5-dsd64-lvl-6] ok
+[snr-crfb5-dsd64-lvl-60] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator crfb5 --modulator-dir ~/dsd-roon-processor/modulators --level-db -60 --seconds 4
+[snr-crfb5-dsd64-lvl-60] ok
+[snr-crfb5-dsd128-lvl-6] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd128 --modulator crfb5 --modulator-dir ~/dsd-roon-processor/modulators --level-db -6 --seconds 4
+[snr-crfb5-dsd128-lvl-6] ok
+[snr-crfb5-dsd128-lvl-60] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd128 --modulator crfb5 --modulator-dir ~/dsd-roon-processor/modulators --level-db -60 --seconds 4
+[snr-crfb5-dsd128-lvl-60] ok
+[snr-crfb7-dsd64-lvl-6] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator crfb7 --modulator-dir ~/dsd-roon-processor/modulators --level-db -6 --seconds 4
+[snr-crfb7-dsd64-lvl-6] ok
+[snr-crfb7-dsd64-lvl-60] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator crfb7 --modulator-dir ~/dsd-roon-processor/modulators --level-db -60 --seconds 4
+[snr-crfb7-dsd64-lvl-60] ok
+[snr-crfb7-dsd128-lvl-6] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd128 --modulator crfb7 --modulator-dir ~/dsd-roon-processor/modulators --level-db -6 --seconds 4
+[snr-crfb7-dsd128-lvl-6] ok
+[snr-crfb7-dsd128-lvl-60] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd128 --modulator crfb7 --modulator-dir ~/dsd-roon-processor/modulators --level-db -60 --seconds 4
+[snr-crfb7-dsd128-lvl-60] ok
+[snr-crfb9-dsd64-lvl-6] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator crfb9 --modulator-dir ~/dsd-roon-processor/modulators --level-db -6 --seconds 4
+[snr-crfb9-dsd64-lvl-6] ok
+[snr-crfb9-dsd64-lvl-60] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator crfb9 --modulator-dir ~/dsd-roon-processor/modulators --level-db -60 --seconds 4
+[snr-crfb9-dsd64-lvl-60] ok
+[snr-crfb9-dsd128-lvl-6] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd128 --modulator crfb9 --modulator-dir ~/dsd-roon-processor/modulators --level-db -6 --seconds 4
+[snr-crfb9-dsd128-lvl-6] ok
+[snr-crfb9-dsd128-lvl-60] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd128 --modulator crfb9 --modulator-dir ~/dsd-roon-processor/modulators --level-db -60 --seconds 4
+[snr-crfb9-dsd128-lvl-60] ok
+[snr-trellis7-m4-dsd64-lvl-6] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator trellis7-m4 --modulator-dir ~/dsd-roon-processor/modulators --level-db -6 --seconds 4
+[snr-trellis7-m4-dsd64-lvl-6] ok
+[snr-trellis7-m4-dsd64-lvl-60] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator trellis7-m4 --modulator-dir ~/dsd-roon-processor/modulators --level-db -60 --seconds 4
+[snr-trellis7-m4-dsd64-lvl-60] ok
+[snr-trellis7-m4-dsd128-lvl-6] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd128 --modulator trellis7-m4 --modulator-dir ~/dsd-roon-processor/modulators --level-db -6 --seconds 4
+[snr-trellis7-m4-dsd128-lvl-6] ok
+[snr-trellis7-m4-dsd128-lvl-60] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd128 --modulator trellis7-m4 --modulator-dir ~/dsd-roon-processor/modulators --level-db -60 --seconds 4
+[snr-trellis7-m4-dsd128-lvl-60] ok
+[snr-trellis7-m16-dsd64-lvl-6] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator trellis7-m16 --modulator-dir ~/dsd-roon-processor/modulators --level-db -6 --seconds 4
+[snr-trellis7-m16-dsd64-lvl-6] overlapped playback; discarding and retrying
+engine busy (running); waiting (1/17280)...
+[snr-trellis7-m16-dsd64-lvl-6] attempt 2: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator trellis7-m16 --modulator-dir ~/dsd-roon-processor/modulators --level-db -6 --seconds 4
+[snr-trellis7-m16-dsd64-lvl-6] ok
+[snr-trellis7-m16-dsd64-lvl-60] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator trellis7-m16 --modulator-dir ~/dsd-roon-processor/modulators --level-db -60 --seconds 4
+[snr-trellis7-m16-dsd64-lvl-60] ok
+[snr-trellis7-m16-dsd128-lvl-6] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd128 --modulator trellis7-m16 --modulator-dir ~/dsd-roon-processor/modulators --level-db -6 --seconds 4
+[snr-trellis7-m16-dsd128-lvl-6] ok
+[snr-trellis7-m16-dsd128-lvl-60] attempt 1: taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd128 --modulator trellis7-m16 --modulator-dir ~/dsd-roon-processor/modulators --level-db -60 --seconds 4
+[snr-trellis7-m16-dsd128-lvl-60] ok
+=== done: ~/dsd-bench/baseline

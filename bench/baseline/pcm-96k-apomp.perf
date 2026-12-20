@@ -1,0 +1,16 @@
+# started on Sun Dec 20 22:32:33 2026
+
+
+ Performance counter stats for 'taskset -c 4 ~/dsd-bench/dsd-tool-baseline bench --modulator-dir ~/dsd-roon-processor/modulators --kernels auto --json-out ~/dsd-bench/baseline/pcm-96k-apomp.json --rate 96000 --mode pcm --filter apodizing-mp':
+
+     9,297,769,477      cycles                                                                
+     7,782,708,127      instructions                                                          
+       502,001,621      branches                                                              
+           125,095      branch-misses                                                         
+
+       2.039456726 seconds time elapsed
+
+       2.030959000 seconds user
+       0.005002000 seconds sys
+
+

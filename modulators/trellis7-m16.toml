@@ -3,7 +3,9 @@ order = 7
 hinf = 1.5
 max_input = 0.469
 trellis = { paths = 16, depth = 32 }
-offline_only = true
+# Realtime since the AVX-512 trellis v2 kernel: 2.5x realtime per core at
+# DSD128 on the Ryzen 5 7600X3D (was 0.2x with the scalar v1 search).
+offline_only = false
 description = "pruned-trellis order-7 NTF, optimized (Gauss-Legendre) zeros over 0-22.05 kHz, Butterworth poles at Hinf=1.5; error-feedback realization, NTF biquad cascade with structural unit-circle zeros"
 
 [dsd64]

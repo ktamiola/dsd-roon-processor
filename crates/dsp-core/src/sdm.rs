@@ -26,9 +26,11 @@ use std::path::Path;
 pub const MAX_ORDER: usize = 12;
 pub const MAX_SECTIONS: usize = (MAX_ORDER + 1) / 2;
 
-/// Default for the hand-scheduled EF asm block (DSD_EF_ASM overrides);
-/// chosen by measurement on the Zen 4 server.
-const EF_ASM_DEFAULT: bool = false;
+/// Default for the hand-scheduled EF asm block (DSD_EF_ASM overrides).
+/// Measured on the Ryzen 5 7600X3D: the asm block runs the crfb modulators
+/// 1.26x faster than the Rust block path (which itself only matched the
+/// original loop), byte-identical output. See bench/REPORT-asm.md.
+const EF_ASM_DEFAULT: bool = true;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct NtfCoeffs {

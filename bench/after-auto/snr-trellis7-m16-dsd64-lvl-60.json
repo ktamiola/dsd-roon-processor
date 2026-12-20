@@ -1,0 +1,19 @@
+{
+  "filter": "sinc-long-lp",
+  "inband_noise_db": -151.4958932384549,
+  "input_rate": 44100,
+  "mode": "dsd64",
+  "modulator": "trellis7-m16",
+  "out_rate": 2822400,
+  "sdm": {
+    "limited": 0,
+    "overloads": 0,
+    "resets": 0
+  },
+  "signal_db": -66.00000344912854,
+  "snr_db": 85.49588978932636,
+  "spurs": [],
+  "thd_db": -120.60033861299354,
+  "tone_db": -60.0,
+  "tone_hz": 1000.0
+}

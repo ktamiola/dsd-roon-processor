@@ -26,15 +26,23 @@ Roon ──bit-perfect──▶ snd-aloop ──▶ capture (core 1)
                      DoP packing → MA3 at 352.8 kHz S32              (core 1)
 ```
 
-## Measured results (Ryzen 5 7600X3D, znver4 build)
+## Measured results (Ryzen 5 7600X3D, znver4 build, AVX-512 kernels)
 
 | item | result |
 |---|---|
-| Full-chain in-band SNR (20 Hz-20 kHz, 1 kHz @ -6 dBFS, DSD128) | 176.7 dB (crfb7), 180.0 dB (trellis7-m4), 183.5 dB (trellis7-m16, offline) |
+| Full-chain in-band SNR (20 Hz-20 kHz, 1 kHz @ -6 dBFS, DSD128) | 176.7 dB (crfb7), 180.0 dB (trellis7-m4), 183.5 dB (trellis7-m16) |
 | Overloads / limiter hits at -6 dBFS | 0 |
-| Chain throughput, one core, one channel | 3.46x realtime (stage-1 5.0x, stage-2 30.6x, modulator 17.3x) |
+| Chain throughput, one core, one channel (DSD128 crfb7) | 22.1x realtime (stage-1 138x, stage-2 76x, modulator 31x); was 3.46x scalar |
+| Engine processing speed, PCM mode (default settings) | 295.9x realtime (was 13.6x) |
+| SIMD kernel output vs scalar reference | byte-identical in `exact` mode on all 11 bench configs; `auto` adds two SNR-gated modulator changes, worst delta 0.07 dB (gate 0.30) |
 | Bit-perfect passthrough | verified byte-identical over 4 s |
 | Pause/stop to silence | ~110 ms |
+
+Full before/after tables, perf counters and the SNR acceptance matrix:
+`bench/REPORT.md`. Kernel selection is runtime (`DSD_KERNELS=auto|exact|scalar`,
+default auto): grouped AVX-512 polyphase stage-1, octet halfband kernel,
+hand-scheduled error-feedback asm block, 8-sample look-ahead modulator and a
+branch-free AVX-512 trellis (bitonic keyed selection, states in registers).
 
 ## Components
 
@@ -80,10 +88,10 @@ floor any measurement near -100 dB.)
 | name | order | H∞ | max input | DSD128 SNR | realtime? |
 |---|---|---|---|---|---|
 | crfb5 | 5 | 1.5 | 0.53 | 144.6 dB | yes |
-| crfb7 (default) | 7 | 1.5 | 0.47 | 176.6 dB | yes |
-| crfb9 | 9 | 1.35 | 0.60 | 178.5 dB | yes |
-| trellis7-m4 | 7 | 1.5 | 0.47 | 180.0 dB | yes (1.5x) |
-| trellis7-m16 | 7 | 1.5 | 0.47 | 183.5 dB | offline only |
+| crfb7 (default) | 7 | 1.5 | 0.47 | 176.6 dB | yes (30.8x) |
+| crfb9 | 9 | 1.35 | 0.60 | 178.5 dB | yes (27.4x) |
+| trellis7-m4 | 7 | 1.5 | 0.47 | 180.0 dB | yes (4.9x) |
+| trellis7-m16 | 7 | 1.5 | 0.47 | 183.5 dB | yes (2.5x, AVX-512 trellis) |
 
 ## One-time Roon setup (two minutes, in the Roon app)
 
@@ -161,6 +169,11 @@ path the MA3 panel shows input/rate/volume only. Two ways to see the title:
   `subscribe`. Settings persist in `/var/lib/dsd-engine/state.json`.
 - Deploy after changes: `deploy/deploy.sh` (rsync → build on the server with
   `-C target-cpu=znver4` → run tests → install → restart).
+- Kernel rollback without a rebuild: add `Environment=DSD_KERNELS=scalar`
+  (original code) or `exact` (byte-identical SIMD only) to
+  `dsd-engine.service`; `DSD_EF_ASM=0` disables just the asm modulator block.
+- Benchmarks: `scripts/bench_matrix.sh <dsd-tool> <outdir> [--perf] [--snr]`
+  (idle-gated, core-pinned), compared with `scripts/bench_compare.py`.
 - Soak test: `sudo -u dsdengine python3 /opt/dsd-engine/bin/soak.py run 8`
   plays randomized mixed-rate material for 8 h, with a 15-minute continuous
   segment every hour so clock drift has time to surface as drops;

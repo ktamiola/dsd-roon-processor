@@ -1,0 +1,19 @@
+{
+  "filter": "sinc-long-lp",
+  "inband_noise_db": -123.49142081576481,
+  "input_rate": 44100,
+  "mode": "dsd64",
+  "modulator": "crfb5",
+  "out_rate": 2822400,
+  "sdm": {
+    "limited": 0,
+    "overloads": 0,
+    "resets": 0
+  },
+  "signal_db": -11.99999941573974,
+  "snr_db": 111.49142140002508,
+  "spurs": [],
+  "thd_db": -135.99379373738626,
+  "tone_db": -6.0,
+  "tone_hz": 1000.0
+}

@@ -1,0 +1,16 @@
+# started on Sun Dec 20 22:36:03 2026
+
+
+ Performance counter stats for 'taskset -c 4 ~/dsd-bench/dsd-tool-baseline analyze --rate 44100 --mode dsd64 --modulator crfb5 --modulator-dir ~/dsd-roon-processor/modulators --level-db -60 --seconds 4':
+
+     9,675,238,784      cycles                                                                
+     8,097,854,697      instructions                                                          
+       661,671,925      branches                                                              
+           560,781      branch-misses                                                         
+
+       2.126549267 seconds time elapsed
+
+       2.081472000 seconds user
+       0.042009000 seconds sys
+
+

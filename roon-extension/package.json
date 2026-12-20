@@ -1,0 +1,20 @@
+{
+  "name": "roon-extension-dsd-engine",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Roon settings and status for the DSD Roon processor engine (PCM -> DSD128 with room correction on the Meitner MA3)",
+  "main": "app.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node app.js"
+  },
+  "dependencies": {
+    "node-roon-api": "github:RoonLabs/node-roon-api",
+    "node-roon-api-image": "github:RoonLabs/node-roon-api-image",
+    "node-roon-api-settings": "github:RoonLabs/node-roon-api-settings",
+    "node-roon-api-status": "github:RoonLabs/node-roon-api-status",
+    "node-roon-api-transport": "github:RoonLabs/node-roon-api-transport"
+  }
+}

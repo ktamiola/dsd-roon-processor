@@ -1,0 +1,23 @@
+name = "crfb5"
+order = 5
+hinf = 1.5
+max_input = 0.527
+description = "order-5 NTF, optimized (Gauss-Legendre) zeros over 0-22.05 kHz, Butterworth poles at Hinf=1.5; error-feedback realization, NTF biquad cascade with structural unit-circle zeros"
+
+[dsd64]
+fs = 2822400
+snr_db = 111.4
+sections = [
+  [-1.0, 0.0, -0.77658736934579, 0.0],
+  [-1.9993013873844203, 1.0, -1.614361843603053, 0.6662413709178345],
+  [-1.9980216779824642, 1.0, -1.800009592027452, 0.8578551408220327],
+]
+
+[dsd128]
+fs = 5644800
+snr_db = 144.6
+sections = [
+  [-1.0, 0.0, -0.7768338356419049, 0.0],
+  [-1.999825339219508, 1.0, -1.614812831122844, 0.6665759887183736],
+  [-1.9995053583280202, 1.0, -1.8003048783349835, 0.8580140216743086],
+]

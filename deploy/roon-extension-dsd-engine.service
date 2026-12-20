@@ -1,0 +1,17 @@
+[Unit]
+Description=Roon extension for the DSD engine (settings + status)
+After=network-online.target dsd-engine.service
+Wants=dsd-engine.service
+
+[Service]
+Type=simple
+User=dsdengine
+Group=audio
+WorkingDirectory=/opt/roon-extension-dsd-engine/app
+ExecStart=/opt/roon-extension-dsd-engine/node/bin/node /opt/roon-extension-dsd-engine/app/app.js
+Environment=DSD_ENGINE_SOCKET=/run/dsd-engine/control.sock
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

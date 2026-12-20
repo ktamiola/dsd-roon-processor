@@ -14,4 +14,5 @@ pub mod pipeline;
 pub mod rates;
 pub mod rew;
 pub mod sdm;
+pub mod simd;
 pub mod spectrum;

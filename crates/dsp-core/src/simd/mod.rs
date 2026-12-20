@@ -1,0 +1,178 @@
+//! Runtime kernel selection for the hand-optimized DSP kernels.
+//!
+//! Every optimized kernel has the original scalar code as its reference; the
+//! choice is made once per constructed DSP object, never per sample.
+//!
+//! Modes (env `DSD_KERNELS`, or `set_mode()` before constructing chains):
+//! - `scalar`: the original code everywhere.
+//! - `exact`:  byte-identical SIMD kernels only (same IEEE ops per output,
+//!   same order); the output stream is identical to `scalar`.
+//! - `auto` (default): the fastest kernels that passed validation, including
+//!   the SNR-gated ones (error-feedback look-ahead, trellis v2 selection).
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelMode {
+    Auto,
+    Scalar,
+    Exact,
+}
+
+impl KernelMode {
+    pub fn id(self) -> &'static str {
+        match self {
+            KernelMode::Auto => "auto",
+            KernelMode::Scalar => "scalar",
+            KernelMode::Exact => "exact",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(KernelMode::Auto),
+            "scalar" => Some(KernelMode::Scalar),
+            "exact" => Some(KernelMode::Exact),
+            _ => None,
+        }
+    }
+}
+
+/// 0 = unset, 1 = auto, 2 = scalar, 3 = exact.
+static MODE: AtomicU8 = AtomicU8::new(0);
+
+fn encode(m: KernelMode) -> u8 {
+    match m {
+        KernelMode::Auto => 1,
+        KernelMode::Scalar => 2,
+        KernelMode::Exact => 3,
+    }
+}
+
+/// Override the kernel mode programmatically (takes precedence over the env).
+pub fn set_mode(m: KernelMode) {
+    MODE.store(encode(m), Ordering::Relaxed);
+}
+
+/// The active kernel mode: `set_mode()` if called, else `DSD_KERNELS`, else auto.
+pub fn mode() -> KernelMode {
+    match MODE.load(Ordering::Relaxed) {
+        1 => KernelMode::Auto,
+        2 => KernelMode::Scalar,
+        3 => KernelMode::Exact,
+        _ => {
+            let m = std::env::var("DSD_KERNELS")
+                .ok()
+                .and_then(|v| KernelMode::from_id(v.trim()))
+                .unwrap_or(KernelMode::Auto);
+            MODE.store(encode(m), Ordering::Relaxed);
+            m
+        }
+    }
+}
+
+/// True when the CPU has the AVX-512 subset the kernels use (F/DQ/VL/BW).
+pub fn have_avx512() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::OnceLock;
+        static HAVE: OnceLock<bool> = OnceLock::new();
+        *HAVE.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("fma")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// SIMD kernels allowed at all (mode is exact/auto and the CPU qualifies).
+pub fn simd_enabled() -> bool {
+    mode() != KernelMode::Scalar && have_avx512()
+}
+
+/// SNR-gated algorithm changes allowed (auto mode only; CPU-independent).
+pub fn gated_enabled() -> bool {
+    mode() == KernelMode::Auto
+}
+
+/// One-line description for logs and bench reports.
+pub fn description() -> String {
+    format!(
+        "mode={} avx512={} simd={} gated={}",
+        mode().id(),
+        have_avx512(),
+        simd_enabled(),
+        gated_enabled()
+    )
+}
+
+/// A 64-byte aligned row of 8 doubles: one AVX-512 vector per row.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Lane8(pub [f64; 8]);
+
+/// 64-byte aligned f64 table stored as rows of 8 (`[rows][8]` layout).
+#[derive(Debug, Clone, Default)]
+pub struct AlignedRows {
+    rows: Vec<Lane8>,
+}
+
+impl AlignedRows {
+    pub fn zeroed(nrows: usize) -> Self {
+        Self {
+            rows: vec![Lane8([0.0; 8]); nrows],
+        }
+    }
+
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[inline]
+    pub fn row(&self, r: usize) -> &[f64; 8] {
+        &self.rows[r].0
+    }
+
+    #[inline]
+    pub fn row_mut(&mut self, r: usize) -> &mut [f64; 8] {
+        &mut self.rows[r].0
+    }
+
+    /// Flat view, 64-byte aligned, length `nrows * 8`.
+    #[inline]
+    pub fn flat(&self) -> &[f64] {
+        unsafe { std::slice::from_raw_parts(self.rows.as_ptr() as *const f64, self.rows.len() * 8) }
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const f64 {
+        self.rows.as_ptr() as *const f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_rows_are_64b_aligned() {
+        let t = AlignedRows::zeroed(7);
+        assert_eq!(t.as_ptr() as usize % 64, 0);
+        assert_eq!(t.flat().len(), 56);
+    }
+
+    #[test]
+    fn mode_ids_roundtrip() {
+        for m in [KernelMode::Auto, KernelMode::Scalar, KernelMode::Exact] {
+            assert_eq!(KernelMode::from_id(m.id()), Some(m));
+        }
+        assert_eq!(KernelMode::from_id("bogus"), None);
+    }
+}

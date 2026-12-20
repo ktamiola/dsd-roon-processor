@@ -5,6 +5,7 @@
 //!   bench    real-time factor per stage on this machine
 //!   filters  validate a REW room-correction profile
 
+mod bench;
 mod dsf;
 
 use clap::{Parser, Subcommand};
@@ -70,7 +71,7 @@ enum Cmd {
         #[arg(long)]
         input: Option<PathBuf>,
     },
-    /// Benchmark each stage; prints real-time factors.
+    /// Benchmark each stage; prints real-time factors (median over --repeat).
     Bench {
         #[arg(long, default_value_t = 44100)]
         rate: u32,
@@ -84,6 +85,21 @@ enum Cmd {
         modulator_dir: PathBuf,
         #[arg(long, default_value_t = 4.0)]
         seconds: f64,
+        /// Timed runs (after one untimed warm-up); median and min reported.
+        #[arg(long, default_value_t = 5)]
+        repeat: usize,
+        /// Room correction profile directory (optional).
+        #[arg(long)]
+        rc: Option<PathBuf>,
+        /// Test signal: sine (997 Hz at -8 dBFS) or silence.
+        #[arg(long, default_value = "sine")]
+        signal: String,
+        /// Kernel selection: auto | scalar | exact.
+        #[arg(long, default_value = "auto")]
+        kernels: String,
+        /// Also write the JSON report to this path.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Validate a REW profile directory.
     Filters {
@@ -291,57 +307,48 @@ fn main() -> anyhow::Result<()> {
             modulator,
             modulator_dir,
             seconds,
+            repeat,
+            rc,
+            signal,
+            kernels,
+            json_out,
         } => {
-            use dsp_core::halfband::HalfbandCascade;
-            use dsp_core::sdm::Modulator;
-            let md = load_modulator(&modulator_dir, &modulator)?;
-            let cfg = build_cfg(rate, &mode, &filter, Some(md.clone()), -6.0, None)?;
-            let n_in = (seconds * rate as f64) as usize;
-            let input: Vec<f64> = (0..n_in)
-                .map(|i| 0.4 * (2.0 * std::f64::consts::PI * 997.0 * i as f64 / rate as f64).sin())
-                .collect();
-
-            // Stage 1
-            let mut front = dsp_core::pipeline::FrontChain::new(&cfg, 0);
-            let mut mid = Vec::with_capacity(n_in * 10);
-            let t0 = Instant::now();
-            for chunk in input.chunks(4096) {
-                front.process(chunk, &mut mid);
-            }
-            let t_stage1 = t0.elapsed().as_secs_f64();
-
-            // Stage 2
-            let dsd_rate = cfg.mode.dsd_rate().unwrap_or(dsp_core::rates::DSD128);
-            let stages = if dsd_rate == dsp_core::rates::DSD128 { 4 } else { 3 };
-            let mut cas = HalfbandCascade::new(stages);
-            let mut hi = Vec::with_capacity(mid.len() * 16 + 16);
-            let t0 = Instant::now();
-            for chunk in mid.chunks(8192) {
-                cas.process(chunk, &mut hi);
-            }
-            let t_stage2 = t0.elapsed().as_secs_f64();
-
-            // SDM (plain error-feedback or trellis, per the modulator file)
-            let mut sdm = Modulator::new(&md, dsd_rate)?;
-            let mut bytes = Vec::with_capacity(hi.len() / 8 + 1);
-            let t0 = Instant::now();
-            sdm.process(&hi, &mut bytes);
-            let t_sdm = t0.elapsed().as_secs_f64();
-
-            let audio_s = n_in as f64 / rate as f64;
-            let report = serde_json::json!({
+            let km = dsp_core::simd::KernelMode::from_id(&kernels)
+                .ok_or_else(|| anyhow::anyhow!("bad kernels {kernels}"))?;
+            dsp_core::simd::set_mode(km);
+            let sig = bench::Signal::from_id(&signal)
+                .ok_or_else(|| anyhow::anyhow!("bad signal {signal}"))?;
+            let md = if mode.starts_with("dsd") {
+                Some(load_modulator(&modulator_dir, &modulator)?)
+            } else {
+                None
+            };
+            let room = match &rc {
+                Some(dir) => Some(RoomProfile::load(dir, rate)?),
+                None => None,
+            };
+            let cfg = build_cfg(rate, &mode, &filter, md, -6.0, room)?;
+            let labels = serde_json::json!({
                 "rate_in": rate,
                 "mode": mode,
                 "filter": filter,
-                "modulator": md.name,
-                "audio_seconds": audio_s,
-                "stage1_s": t_stage1, "stage1_rt": audio_s / t_stage1,
-                "stage2_s": t_stage2, "stage2_rt": audio_s / t_stage2,
-                "sdm_s": t_sdm, "sdm_rt": audio_s / t_sdm,
-                "chain_rt_one_core": audio_s / (t_stage1 + t_stage2 + t_sdm),
-                "overloads": sdm.metrics().overloads,
+                "modulator": if mode.starts_with("dsd") { Some(modulator.clone()) } else { None },
+                "rc": rc.as_ref().map(|p| p.display().to_string()),
+                "signal": signal,
+                "seconds": seconds,
+                "repeat": repeat,
+                "kernels_requested": kernels,
             });
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            bench::run(
+                &cfg,
+                &bench::BenchSpec {
+                    seconds,
+                    repeat,
+                    signal: sig,
+                    json_out,
+                },
+                labels,
+            )?;
         }
         Cmd::Filters { profile, rate } => {
             let p = RoomProfile::load(&profile, rate)?;

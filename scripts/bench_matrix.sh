@@ -45,9 +45,11 @@ EOF
 is_free() { st="$(engine_state)"; [ "$st" = "idle" ] || [ "$st" = "no-engine" ]; }
 
 wait_idle() {
-  for _ in $(seq 1 240); do
+  # Patience in 5 s polls; override with BENCH_IDLE_TRIES (default ~20 min).
+  local tries="${BENCH_IDLE_TRIES:-240}" i
+  for i in $(seq 1 "$tries"); do
     is_free && return 0
-    echo "engine busy ($(engine_state)); waiting 5 s..."
+    [ $((i % 24)) -eq 1 ] && echo "engine busy ($(engine_state)); waiting ($i/$tries)..."
     sleep 5
   done
   echo "engine never went idle" >&2

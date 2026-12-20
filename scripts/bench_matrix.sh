@@ -85,6 +85,10 @@ run_one() {
 
 bench() {
   local name="$1"; shift
+  if [ -n "${BENCH_ONLY:-}" ] && ! echo "$name" | grep -qE "$BENCH_ONLY"; then
+    echo "[$name] skipped (BENCH_ONLY=$BENCH_ONLY)"
+    return 0
+  fi
   run_one "$name" bench --modulator-dir "$MODDIR" --kernels "$KERNELS" \
     --json-out "$OUT/$name.json" "$@"
 }

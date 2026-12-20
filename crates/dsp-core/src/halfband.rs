@@ -17,6 +17,9 @@ pub struct HalfbandStage {
     len: usize,
     /// Number of input samples consumed so far (global index of next input).
     consumed: usize,
+    /// Use the byte-identical AVX-512 octet kernel.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    simd: bool,
 }
 
 impl HalfbandStage {
@@ -37,10 +40,17 @@ impl HalfbandStage {
             hist: vec![0.0; cap],
             len: 0,
             consumed: 0,
+            simd: crate::simd::simd_enabled(),
         };
         // Prefill t0-1 zeros so processing can start immediately.
         s.len = t0 - 1;
         s
+    }
+
+    /// Test/bench support: force the SIMD kernel on or off (byte-identical).
+    #[doc(hidden)]
+    pub fn force_kernel(&mut self, simd: bool) {
+        self.simd = simd && crate::simd::have_avx512();
     }
 
     pub fn taps_dense(&self) -> usize {
@@ -69,7 +79,26 @@ impl HalfbandStage {
         // newest history element is the current sample), produce two outputs.
         let first_m = self.len; // local index of the first new sample
         self.len += input.len();
-        for m in first_m..self.len {
+        #[allow(unused_mut)]
+        let mut m = first_m;
+        #[cfg(target_arch = "x86_64")]
+        if self.simd {
+            let octets = (self.len - m) / 8 * 8;
+            if octets > 0 {
+                unsafe {
+                    crate::simd::hb512::hb_octets(
+                        &self.e0_rev,
+                        &self.hist[..self.len],
+                        m,
+                        octets,
+                        self.center_delay,
+                        out,
+                    );
+                }
+                m += octets;
+            }
+        }
+        for m in m..self.len {
             // y_even = dense dot over x[m - t0 + 1 ..= m]
             let seg = &self.hist[m + 1 - t0..=m];
             let mut acc = 0.0f64;

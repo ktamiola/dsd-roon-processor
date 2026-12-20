@@ -377,6 +377,7 @@ impl Session {
     ) -> anyhow::Result<Session> {
         let fs_in = chain_cfg.fs_in;
         let mode = chain_cfg.mode;
+        tracing::info!("kernels: {}", dsp_core::simd::description());
         let stop = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
 

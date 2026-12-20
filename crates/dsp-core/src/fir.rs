@@ -26,6 +26,9 @@ pub struct RationalResampler {
     /// Next output index.
     next_out: i64,
     group_delay_virtual: usize,
+    /// AVX-512 grouped kernel (byte-identical); None = scalar reference.
+    #[cfg(target_arch = "x86_64")]
+    grouped: Option<crate::simd::fir512::GroupedResampler>,
 }
 
 impl RationalResampler {
@@ -50,12 +53,29 @@ impl RationalResampler {
             written: 0,
             next_out: 0,
             group_delay_virtual: (proto.len() - 1) / 2,
+            #[cfg(target_arch = "x86_64")]
+            grouped: None,
         };
+        s.force_kernel(crate::simd::simd_enabled());
         // Prefill T-1 zeros as negative history so output starts immediately.
         s.base = -((taps_per_phase as i64) - 1);
         s.len = taps_per_phase - 1;
         s.written = 0;
         s
+    }
+
+    /// Test/bench support: force the SIMD kernel on or off (on only takes
+    /// effect on AVX-512 machines). Output is byte-identical either way.
+    #[doc(hidden)]
+    pub fn force_kernel(&mut self, simd: bool) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.grouped = (simd && crate::simd::have_avx512()).then(|| {
+                crate::simd::fir512::GroupedResampler::new(&self.phases_rev, self.l, self.m)
+            });
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = simd;
     }
 
     pub fn l(&self) -> usize {
@@ -98,6 +118,18 @@ impl RationalResampler {
         self.written += input.len() as i64;
 
         // Produce every output whose newest required input has arrived.
+        #[cfg(target_arch = "x86_64")]
+        if let Some(g) = self.grouped.as_ref() {
+            g.produce(
+                &self.phases_rev,
+                &self.hist[..self.len],
+                self.base,
+                self.written,
+                &mut self.next_out,
+                out,
+            );
+            return;
+        }
         loop {
             let j = self.next_out * self.m as i64;
             let i0 = j.div_euclid(self.l as i64);

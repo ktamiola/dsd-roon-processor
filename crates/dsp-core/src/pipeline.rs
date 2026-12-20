@@ -236,14 +236,19 @@ impl BackChain {
                 scratch,
             } => {
                 // Limit at the mid rate (true-peak aware enough at 352.8k),
-                // then interpolate and modulate.
-                scratch.clear();
-                scratch.extend_from_slice(mid);
-                limiter.process_inplace(scratch);
+                // then interpolate and modulate. Tiled in 256-sample sub-blocks
+                // so the high-rate buffer (256 * 16 = 4 Ki samples = 32 KB at
+                // DSD128) stays in L1/L2; every stage streams, so the output
+                // is byte-identical to whole-buffer processing.
                 let mut hi = sdm_scratch_hi();
-                hi.clear();
-                cascade.process(scratch, &mut hi);
-                sdm.process(&hi, bytes);
+                for chunk in mid.chunks(256) {
+                    scratch.clear();
+                    scratch.extend_from_slice(chunk);
+                    limiter.process_inplace(scratch);
+                    hi.clear();
+                    cascade.process(scratch, &mut hi);
+                    sdm.process(&hi, bytes);
+                }
                 set_sdm_scratch_hi(hi);
             }
             BackChain::Pcm { .. } => panic!("process_dsd on PCM chain"),

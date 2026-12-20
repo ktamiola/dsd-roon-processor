@@ -12,6 +12,13 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+#[cfg(target_arch = "x86_64")]
+pub mod fir512;
+#[cfg(target_arch = "x86_64")]
+pub mod hb512;
+#[cfg(target_arch = "x86_64")]
+pub mod trellis512;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelMode {
     Auto,

@@ -216,6 +216,25 @@ impl ErrorFeedbackSdm {
     /// Process a block of input (full-modulation units, |u| <= ~max_input)
     /// appending packed DSD bytes (MSB-first = oldest first).
     pub fn process(&mut self, input: &[f64], bytes: &mut Vec<u8>) {
+        if crate::simd::mode() == crate::simd::KernelMode::Scalar {
+            self.process_scalar_reference(input, bytes);
+            return;
+        }
+        match self.nsec {
+            1 => self.run_blocks::<1>(input, bytes),
+            2 => self.run_blocks::<2>(input, bytes),
+            3 => self.run_blocks::<3>(input, bytes),
+            4 => self.run_blocks::<4>(input, bytes),
+            5 => self.run_blocks::<5>(input, bytes),
+            6 => self.run_blocks::<6>(input, bytes),
+            _ => self.process_scalar_reference(input, bytes),
+        }
+    }
+
+    /// The original per-sample loop: the byte-identity reference for the
+    /// restructured block path (and the `scalar` kernel mode).
+    #[doc(hidden)]
+    pub fn process_scalar_reference(&mut self, input: &[f64], bytes: &mut Vec<u8>) {
         let mut acc = self.acc;
         let mut nbits = self.acc_bits;
         for &x in input {
@@ -236,6 +255,441 @@ impl ErrorFeedbackSdm {
         }
         self.acc = acc;
         self.acc_bits = nbits;
+    }
+
+    /// Byte-identical restructured path: const-generic section count keeps
+    /// the DF2T states in registers, the error-feedback sum is accumulated
+    /// during the cascade update (bitwise equal to the reference's separate
+    /// `f` loop by sign symmetry of round-to-nearest), the input limiter
+    /// check is hoisted to a per-byte peak test, and each 8-sample block
+    /// emits its output byte directly.
+    fn run_blocks<const N: usize>(&mut self, input: &[f64], bytes: &mut Vec<u8>) {
+        debug_assert_eq!(self.nsec, N);
+        let mut sec = [[0.0f64; 4]; N];
+        sec.copy_from_slice(&self.sec[..N]);
+        let mut s1 = [0.0f64; N];
+        s1.copy_from_slice(&self.s1[..N]);
+        let mut s2 = [0.0f64; N];
+        s2.copy_from_slice(&self.s2[..N]);
+        // Entering sum over current states, same order as the reference.
+        let mut s_sum = 0.0f64;
+        for v in s1.iter() {
+            s_sum += *v;
+        }
+        let clamp_y = self.clamp_y;
+        let max_input = self.max_input;
+        let mut consecutive = self.consecutive_overloads;
+        let mut metrics = self.metrics;
+        let mut acc = self.acc;
+        let mut nbits = self.acc_bits;
+
+        let mut idx = 0usize;
+        let n = input.len();
+        // Finish a partial byte with single steps.
+        while nbits != 0 && idx < n {
+            let x = input[idx];
+            let u = if x.abs() > max_input {
+                metrics.limited += 1;
+                x.clamp(-max_input, max_input)
+            } else {
+                x
+            };
+            let bit = ef_step_local::<N>(&sec, &mut s1, &mut s2, &mut s_sum, u, clamp_y, &mut metrics, &mut consecutive);
+            acc = (acc << 1) | bit as u8;
+            nbits += 1;
+            if nbits == 8 {
+                bytes.push(acc);
+                acc = 0;
+                nbits = 0;
+            }
+            idx += 1;
+        }
+        // Whole bytes.
+        while idx + 8 <= n {
+            let blk: &[f64; 8] = input[idx..idx + 8].try_into().unwrap();
+            let mut peak = 0.0f64;
+            for &x in blk.iter() {
+                peak = peak.max(x.abs());
+            }
+            let mut byte = 0u8;
+            if peak <= max_input {
+                for &u in blk.iter() {
+                    let bit =
+                        ef_step_local::<N>(&sec, &mut s1, &mut s2, &mut s_sum, u, clamp_y, &mut metrics, &mut consecutive);
+                    byte = (byte << 1) | bit as u8;
+                }
+            } else {
+                for &x in blk.iter() {
+                    let u = if x.abs() > max_input {
+                        metrics.limited += 1;
+                        x.clamp(-max_input, max_input)
+                    } else {
+                        x
+                    };
+                    let bit =
+                        ef_step_local::<N>(&sec, &mut s1, &mut s2, &mut s_sum, u, clamp_y, &mut metrics, &mut consecutive);
+                    byte = (byte << 1) | bit as u8;
+                }
+            }
+            bytes.push(byte);
+            idx += 8;
+        }
+        // Tail singles.
+        while idx < n {
+            let x = input[idx];
+            let u = if x.abs() > max_input {
+                metrics.limited += 1;
+                x.clamp(-max_input, max_input)
+            } else {
+                x
+            };
+            let bit = ef_step_local::<N>(&sec, &mut s1, &mut s2, &mut s_sum, u, clamp_y, &mut metrics, &mut consecutive);
+            acc = (acc << 1) | bit as u8;
+            nbits += 1;
+            if nbits == 8 {
+                bytes.push(acc);
+                acc = 0;
+                nbits = 0;
+            }
+            idx += 1;
+        }
+
+        self.s1[..N].copy_from_slice(&s1);
+        self.s2[..N].copy_from_slice(&s2);
+        self.consecutive_overloads = consecutive;
+        self.metrics = metrics;
+        self.acc = acc;
+        self.acc_bits = nbits;
+    }
+}
+
+/// One modulator step on register-resident state. Bitwise equal to
+/// `ErrorFeedbackSdm::step`: `y = u + sum(s1)` equals the reference's
+/// `u - f` (`f` accumulated by subtraction) because round-to-nearest is an
+/// odd function, and the running sum is rebuilt in ascending section order
+/// during the cascade update exactly like the reference's fresh `f` loop.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn ef_step_local<const N: usize>(
+    sec: &[[f64; 4]; N],
+    s1: &mut [f64; N],
+    s2: &mut [f64; N],
+    s_sum: &mut f64,
+    u: f64,
+    clamp_y: f64,
+    metrics: &mut SdmMetrics,
+    consecutive: &mut u32,
+) -> bool {
+    let y = u + *s_sum;
+    let ge = y >= 0.0;
+    let v = if ge { 1.0 } else { -1.0 };
+    let mut e = v - y;
+    if y.abs() > clamp_y {
+        metrics.overloads += 1;
+        *consecutive += 1;
+        e = v - y.clamp(-clamp_y, clamp_y);
+        if *consecutive > 128 {
+            for st in s1.iter_mut() {
+                *st *= 0.25;
+            }
+            for st in s2.iter_mut() {
+                *st *= 0.25;
+            }
+            metrics.resets += 1;
+            *consecutive = 0;
+        }
+    } else {
+        *consecutive = 0;
+    }
+    let mut x = e;
+    let mut ns = 0.0f64;
+    for j in 0..N {
+        let [b1, b2, a1, a2] = sec[j];
+        let pj = x + s1[j];
+        s1[j] = b1.mul_add(x, s2[j] - a1 * pj);
+        s2[j] = b2.mul_add(x, -(a2 * pj));
+        ns += s1[j];
+        x = pj;
+    }
+    *s_sum = ns;
+    ge
+}
+
+/// Error-feedback modulator with 8-sample block look-ahead (SNR-gated).
+///
+/// The loop filter `f = H_f(z) e` is an LTI system on the DF2T cascade state
+/// `s` (dimension 2*nsec): `s' = A s + B e`, `f = -F s`. Over a block of 8
+/// samples the quantizer inputs unroll to
+///
+///   y[k] = u[k] + F A^k s0 + sum_{m<k} h_{k-1-m} e[m],   h_j = F A^j B,
+///
+/// so the only loop-carried dependency is one scalar FMA per sample (the
+/// `h_0 e[m]` term); the `F A^k s0` accumulators and the end-of-block state
+/// update `s8 = A^8 s0 + sum A^{7-m} B e[m]` are off the critical path and
+/// vectorize. All tables are built by stepping the exact cascade arithmetic,
+/// so they are exact to double precision; the block recursion itself rounds
+/// differently from the sequential reference (hence SNR-gated, not
+/// byte-identical). Blocks containing a quantizer overload are recomputed
+/// with the exact per-sample path, preserving clamp and reset behaviour.
+pub struct EfLookaheadSdm {
+    nsec: usize,
+    sec: [[f64; 4]; MAX_SECTIONS],
+    /// Packed state: [s1_0..s1_{n-1}, s2_0..s2_{n-1}].
+    st: [f64; 2 * MAX_SECTIONS],
+    /// cac[i][k] = (F A^k)[i]: contribution of state i to y[k].
+    cac: [[f64; 8]; 2 * MAX_SECTIONS],
+    /// hshift[m][k] = h_{k-1-m} for k > m, else 0.
+    hshift: [[f64; 8]; 8],
+    /// a8col[j] = A^8 e_j (column).
+    a8col: [[f64; 2 * MAX_SECTIONS]; 2 * MAX_SECTIONS],
+    /// a7mb[m] = A^{7-m} B.
+    a7mb: [[f64; 2 * MAX_SECTIONS]; 8],
+    clamp_y: f64,
+    max_input: f64,
+    consecutive_overloads: u32,
+    pub metrics: SdmMetrics,
+    acc: u8,
+    acc_bits: u8,
+}
+
+impl EfLookaheadSdm {
+    pub fn new(def: &ModulatorDef, dsd_rate: u32) -> anyhow::Result<Self> {
+        let c = def
+            .coeffs_for(dsd_rate)
+            .ok_or_else(|| anyhow::anyhow!("modulator {} has no coefficients for {dsd_rate}", def.name))?;
+        anyhow::ensure!(c.sections.len() <= MAX_SECTIONS, "too many sections");
+        let nsec = c.sections.len();
+        let mut sec = [[0.0; 4]; MAX_SECTIONS];
+        sec[..nsec].copy_from_slice(&c.sections);
+        let s = 2 * nsec;
+
+        // Exact cascade step on a packed state (same arithmetic as step()).
+        let cascade = |st: &mut [f64; 2 * MAX_SECTIONS], e: f64| {
+            let mut x = e;
+            for (j, secj) in sec.iter().enumerate().take(nsec) {
+                let [b1, b2, a1, a2] = *secj;
+                let pj = x + st[j];
+                let s1n = b1.mul_add(x, st[nsec + j] - a1 * pj);
+                let s2n = b2.mul_add(x, -(a2 * pj));
+                st[j] = s1n;
+                st[nsec + j] = s2n;
+                x = pj;
+            }
+        };
+        let fsum = |st: &[f64; 2 * MAX_SECTIONS]| {
+            let mut acc = 0.0f64;
+            for v in st.iter().take(nsec) {
+                acc += *v;
+            }
+            acc
+        };
+
+        // F A^k rows via exact evolution of each basis state.
+        let mut cac = [[0.0f64; 8]; 2 * MAX_SECTIONS];
+        let mut a8col = [[0.0f64; 2 * MAX_SECTIONS]; 2 * MAX_SECTIONS];
+        for i in 0..s {
+            let mut v = [0.0f64; 2 * MAX_SECTIONS];
+            v[i] = 1.0;
+            cac[i][0] = fsum(&v);
+            for k in 1..=8 {
+                cascade(&mut v, 0.0);
+                if k < 8 {
+                    cac[i][k] = fsum(&v);
+                }
+            }
+            a8col[i] = v;
+        }
+        // B and its evolutions; h_j = F(A^j B).
+        let mut bvec = [0.0f64; 2 * MAX_SECTIONS];
+        cascade(&mut bvec, 1.0);
+        let mut h = [0.0f64; 8];
+        let mut a7mb = [[0.0f64; 2 * MAX_SECTIONS]; 8];
+        let mut ev = bvec;
+        for j in 0..8 {
+            h[j] = fsum(&ev);
+            a7mb[7 - j] = ev;
+            if j < 7 {
+                cascade(&mut ev, 0.0);
+            }
+        }
+        let mut hshift = [[0.0f64; 8]; 8];
+        for (m, row) in hshift.iter_mut().enumerate() {
+            for (k, slot) in row.iter_mut().enumerate() {
+                if k > m {
+                    *slot = h[k - 1 - m];
+                }
+            }
+        }
+
+        Ok(Self {
+            nsec,
+            sec,
+            st: [0.0; 2 * MAX_SECTIONS],
+            cac,
+            hshift,
+            a8col,
+            a7mb,
+            clamp_y: 2.0,
+            max_input: def.max_input,
+            consecutive_overloads: 0,
+            metrics: SdmMetrics::default(),
+            acc: 0,
+            acc_bits: 0,
+        })
+    }
+
+    pub fn max_input(&self) -> f64 {
+        self.max_input
+    }
+
+    /// Exact per-sample step (reference semantics incl. clamp and reset);
+    /// used for byte alignment, tails, and overloaded blocks.
+    fn scalar_step(&mut self, u: f64) -> bool {
+        let n = self.nsec;
+        let mut sum = 0.0f64;
+        for v in self.st.iter().take(n) {
+            sum += *v;
+        }
+        let y = u + sum;
+        let ge = y >= 0.0;
+        let v = if ge { 1.0 } else { -1.0 };
+        let mut e = v - y;
+        if y.abs() > self.clamp_y {
+            self.metrics.overloads += 1;
+            self.consecutive_overloads += 1;
+            e = v - y.clamp(-self.clamp_y, self.clamp_y);
+            if self.consecutive_overloads > 128 {
+                for st in self.st.iter_mut() {
+                    *st *= 0.25;
+                }
+                self.metrics.resets += 1;
+                self.consecutive_overloads = 0;
+            }
+        } else {
+            self.consecutive_overloads = 0;
+        }
+        let mut x = e;
+        for j in 0..n {
+            let [b1, b2, a1, a2] = self.sec[j];
+            let pj = x + self.st[j];
+            let s1n = b1.mul_add(x, self.st[n + j] - a1 * pj);
+            let s2n = b2.mul_add(x, -(a2 * pj));
+            self.st[j] = s1n;
+            self.st[n + j] = s2n;
+            x = pj;
+        }
+        ge
+    }
+
+    /// One 8-sample block through the look-ahead recursion (inputs already
+    /// limited). Falls back to the exact path when the quantizer overloads.
+    #[inline]
+    fn block8(&mut self, blk: &[f64; 8], bytes: &mut Vec<u8>) {
+        let s = 2 * self.nsec;
+        let st0 = self.st;
+        let mut accv = *blk;
+        for i in 0..s {
+            let c = &self.cac[i];
+            let sv = st0[i];
+            for k in 0..8 {
+                accv[k] = c[k].mul_add(sv, accv[k]);
+            }
+        }
+        let mut e = [0.0f64; 8];
+        let mut byte = 0u8;
+        for m in 0..8 {
+            let y = accv[m];
+            if !(y.abs() <= self.clamp_y) {
+                // Overload (or NaN): recompute the block exactly.
+                self.st = st0;
+                let mut b = 0u8;
+                for &u in blk.iter() {
+                    b = (b << 1) | self.scalar_step(u) as u8;
+                }
+                bytes.push(b);
+                return;
+            }
+            let ge = y >= 0.0;
+            let v = if ge { 1.0 } else { -1.0 };
+            let ev = v - y;
+            e[m] = ev;
+            byte = (byte << 1) | ge as u8;
+            let hs = &self.hshift[m];
+            for k in 0..8 {
+                accv[k] = hs[k].mul_add(ev, accv[k]);
+            }
+        }
+        self.consecutive_overloads = 0;
+        // s8 = A^8 s0 + sum_m A^{7-m} B e[m]
+        let mut ns = [0.0f64; 2 * MAX_SECTIONS];
+        for j in 0..s {
+            let col = &self.a8col[j];
+            let sv = st0[j];
+            for (i2, slot) in ns.iter_mut().enumerate().take(s) {
+                *slot = col[i2].mul_add(sv, *slot);
+            }
+        }
+        for m in 0..8 {
+            let col = &self.a7mb[m];
+            let ev = e[m];
+            for (i2, slot) in ns.iter_mut().enumerate().take(s) {
+                *slot = col[i2].mul_add(ev, *slot);
+            }
+        }
+        self.st[..s].copy_from_slice(&ns[..s]);
+        bytes.push(byte);
+    }
+
+    #[inline]
+    fn limit(&mut self, x: f64) -> f64 {
+        if x.abs() > self.max_input {
+            self.metrics.limited += 1;
+            x.clamp(-self.max_input, self.max_input)
+        } else {
+            x
+        }
+    }
+
+    fn step_single(&mut self, x: f64, bytes: &mut Vec<u8>) {
+        let u = self.limit(x);
+        let bit = self.scalar_step(u);
+        self.acc = (self.acc << 1) | bit as u8;
+        self.acc_bits += 1;
+        if self.acc_bits == 8 {
+            bytes.push(self.acc);
+            self.acc = 0;
+            self.acc_bits = 0;
+        }
+    }
+
+    pub fn process(&mut self, input: &[f64], bytes: &mut Vec<u8>) {
+        let mut idx = 0usize;
+        let n = input.len();
+        while self.acc_bits != 0 && idx < n {
+            self.step_single(input[idx], bytes);
+            idx += 1;
+        }
+        while idx + 8 <= n {
+            let blk: &[f64; 8] = input[idx..idx + 8].try_into().unwrap();
+            let mut peak = 0.0f64;
+            for &x in blk.iter() {
+                peak = peak.max(x.abs());
+            }
+            if peak <= self.max_input {
+                self.block8(blk, bytes);
+            } else {
+                let mut tmp = [0.0f64; 8];
+                for (t, &x) in tmp.iter_mut().zip(blk.iter()) {
+                    *t = self.limit(x);
+                }
+                self.block8(&tmp, bytes);
+            }
+            idx += 8;
+        }
+        while idx < n {
+            self.step_single(input[idx], bytes);
+            idx += 1;
+        }
     }
 }
 
@@ -437,16 +891,241 @@ impl TrellisSdm {
     }
 }
 
+/// Shared state of the v2 (keyed-selection) trellis. `repr(align(64))` with
+/// the SoA arrays first so every path row is one or more whole AVX-512
+/// vectors; the scalar reference and the AVX-512 kernel run bit-identical
+/// arithmetic on this same layout.
+#[repr(C, align(64))]
+pub struct TrellisCore {
+    pub s1: [[f64; MAX_TRELLIS_PATHS]; MAX_SECTIONS],
+    pub s2: [[f64; MAX_TRELLIS_PATHS]; MAX_SECTIONS],
+    pub cost: [f64; MAX_TRELLIS_PATHS],
+    pub hist: [u64; MAX_TRELLIS_PATHS],
+    pub sec: [[f64; 4]; MAX_SECTIONS],
+    pub nsec: usize,
+    pub m: usize,
+    pub depth: u32,
+    pub lambda: f64,
+}
+
+/// Key for the keyed selection rule: the cost's low 6 mantissa bits are
+/// replaced by the candidate index (costs are never negative, so unsigned
+/// integer order equals float order; the stored costs keep full precision).
+#[inline]
+fn trellis_key(cost: f64, idx: usize) -> u64 {
+    (cost.to_bits() & !0x3F) | idx as u64
+}
+
+impl TrellisCore {
+    /// One step of the v2 selection rule: scalar reference (any m, nsec).
+    /// The AVX-512 kernel must match this bit for bit.
+    pub fn step_scalar(&mut self, u: f64) -> bool {
+        let m = self.m;
+        let nsec = self.nsec;
+        // y[p] = u + sum_j s1[j][p] (ascending j, like the v1 loop).
+        let mut y = [0.0f64; MAX_TRELLIS_PATHS];
+        for yp in y.iter_mut().take(m) {
+            *yp = u;
+        }
+        for j in 0..nsec {
+            let s1j = &self.s1[j];
+            for (p, yp) in y.iter_mut().enumerate().take(m) {
+                *yp += s1j[p];
+            }
+        }
+        // Candidate errors, full-precision costs, and selection keys.
+        let mut ep = [0.0f64; MAX_TRELLIS_PATHS];
+        let mut en = [0.0f64; MAX_TRELLIS_PATHS];
+        let mut cp = [0.0f64; MAX_TRELLIS_PATHS];
+        let mut cn = [0.0f64; MAX_TRELLIS_PATHS];
+        let mut keys = [u64::MAX; 2 * MAX_TRELLIS_PATHS];
+        for p in 0..m {
+            ep[p] = 1.0 - y[p];
+            en[p] = -1.0 - y[p];
+            cp[p] = self.cost[p].mul_add(self.lambda, ep[p] * ep[p]);
+            cn[p] = self.cost[p].mul_add(self.lambda, en[p] * en[p]);
+            keys[2 * p] = trellis_key(cp[p], 2 * p);
+            keys[2 * p + 1] = trellis_key(cn[p], 2 * p + 1);
+        }
+        keys[..2 * m].sort_unstable();
+        // Survivors in key order (best path always in slot 0).
+        let mut ns1 = [[0.0f64; MAX_TRELLIS_PATHS]; MAX_SECTIONS];
+        let mut ns2 = [[0.0f64; MAX_TRELLIS_PATHS]; MAX_SECTIONS];
+        let mut ncost = [f64::INFINITY; MAX_TRELLIS_PATHS];
+        let mut nhist = [0u64; MAX_TRELLIS_PATHS];
+        for i in 0..m {
+            let idx = (keys[i] & 0x3F) as usize;
+            let parent = idx >> 1;
+            let pos = idx & 1 == 0;
+            let e = if pos { ep[parent] } else { en[parent] };
+            ncost[i] = if pos { cp[parent] } else { cn[parent] };
+            nhist[i] = (self.hist[parent] << 1) | pos as u64;
+            let mut x = e;
+            for j in 0..nsec {
+                let [b1, b2, a1, a2] = self.sec[j];
+                let s1o = self.s1[j][parent];
+                let s2o = self.s2[j][parent];
+                let pj = x + s1o;
+                ns1[j][i] = b1.mul_add(x, s2o - a1 * pj);
+                ns2[j][i] = b2.mul_add(x, -(a2 * pj));
+                x = pj;
+            }
+        }
+        for j in 0..nsec {
+            self.s1[j][..m].copy_from_slice(&ns1[j][..m]);
+            self.s2[j][..m].copy_from_slice(&ns2[j][..m]);
+        }
+        self.cost[..m].copy_from_slice(&ncost[..m]);
+        self.hist[..m].copy_from_slice(&nhist[..m]);
+        // Normalize so costs stay bounded (slot 0 is the minimum).
+        if self.cost[0] > 1e6 {
+            let b = self.cost[0];
+            for c in self.cost[..m].iter_mut() {
+                *c -= b;
+            }
+        }
+        let shift = (self.depth - 1) as u64;
+        let decided = (self.hist[0] >> shift) & 1 == 1;
+        // Decision feedback: kill paths that disagree with the emitted bit.
+        for p in 0..m {
+            if (self.hist[p] >> shift) & 1 != decided as u64 {
+                self.cost[p] = f64::INFINITY;
+            }
+        }
+        decided
+    }
+}
+
+/// Pruned-trellis modulator, v2: keyed selection (SNR-gated vs v1) with an
+/// AVX-512 kernel that is bit-exact against `TrellisCore::step_scalar`.
+pub struct TrellisV2 {
+    pub core: TrellisCore,
+    use_avx512: bool,
+    max_input: f64,
+    pub metrics: SdmMetrics,
+    acc: u8,
+    acc_bits: u8,
+}
+
+impl TrellisV2 {
+    pub fn new(def: &ModulatorDef, dsd_rate: u32) -> anyhow::Result<Self> {
+        let t = def
+            .trellis
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("modulator {} has no trellis table", def.name))?;
+        anyhow::ensure!(
+            (2..=MAX_TRELLIS_PATHS).contains(&t.paths),
+            "paths out of range"
+        );
+        anyhow::ensure!((4..=63).contains(&t.depth), "depth out of range");
+        let c = def
+            .coeffs_for(dsd_rate)
+            .ok_or_else(|| anyhow::anyhow!("modulator {} has no coefficients for {dsd_rate}", def.name))?;
+        let mut sec = [[0.0; 4]; MAX_SECTIONS];
+        sec[..c.sections.len()].copy_from_slice(&c.sections);
+        let mut core = TrellisCore {
+            s1: [[0.0; MAX_TRELLIS_PATHS]; MAX_SECTIONS],
+            s2: [[0.0; MAX_TRELLIS_PATHS]; MAX_SECTIONS],
+            cost: [f64::INFINITY; MAX_TRELLIS_PATHS],
+            hist: [0; MAX_TRELLIS_PATHS],
+            sec,
+            nsec: c.sections.len(),
+            m: t.paths,
+            depth: t.depth,
+            lambda: 1.0 - 1.0 / (8.0 * t.depth as f64),
+        };
+        core.cost[0] = 0.0;
+        let mut s = Self {
+            core,
+            use_avx512: crate::simd::simd_enabled() && matches!(t.paths, 4 | 8 | 16),
+            max_input: def.max_input,
+            metrics: SdmMetrics::default(),
+            acc: 0,
+            acc_bits: 0,
+        };
+        // Prime with silence so every subsequent step emits exactly one bit.
+        let zeros = vec![0.0f64; t.depth as usize];
+        let mut sink = Vec::new();
+        s.process(&zeros, &mut sink);
+        s.acc = 0;
+        s.acc_bits = 0;
+        Ok(s)
+    }
+
+    pub fn max_input(&self) -> f64 {
+        self.max_input
+    }
+
+    /// Test/bench support: force the AVX-512 step kernel on or off.
+    #[doc(hidden)]
+    pub fn force_kernel(&mut self, simd: bool) {
+        self.use_avx512 =
+            simd && crate::simd::have_avx512() && matches!(self.core.m, 4 | 8 | 16);
+    }
+
+    pub fn process(&mut self, input: &[f64], bytes: &mut Vec<u8>) {
+        let mut acc = self.acc;
+        let mut nbits = self.acc_bits;
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx512 {
+            unsafe {
+                crate::simd::trellis512::run(
+                    &mut self.core,
+                    input,
+                    self.max_input,
+                    &mut self.metrics,
+                    &mut acc,
+                    &mut nbits,
+                    bytes,
+                );
+            }
+            self.acc = acc;
+            self.acc_bits = nbits;
+            return;
+        }
+        for &x in input {
+            let u = if x.abs() > self.max_input {
+                self.metrics.limited += 1;
+                x.clamp(-self.max_input, self.max_input)
+            } else {
+                x
+            };
+            let bit = self.core.step_scalar(u);
+            acc = (acc << 1) | bit as u8;
+            nbits += 1;
+            if nbits == 8 {
+                bytes.push(acc);
+                acc = 0;
+                nbits = 0;
+            }
+        }
+        self.acc = acc;
+        self.acc_bits = nbits;
+    }
+}
+
 /// Either modulator behind one interface.
 pub enum Modulator {
     Ef(ErrorFeedbackSdm),
+    EfLa(Box<EfLookaheadSdm>),
     Trellis(Box<TrellisSdm>),
+    TrellisV2(Box<TrellisV2>),
 }
 
 impl Modulator {
+    /// Build the modulator for the current kernel mode: `auto` uses the
+    /// SNR-gated implementations (look-ahead EF, trellis v2); `scalar` and
+    /// `exact` keep the byte-identical originals.
     pub fn new(def: &ModulatorDef, dsd_rate: u32) -> anyhow::Result<Self> {
+        let gated = crate::simd::gated_enabled();
         if def.trellis.is_some() {
-            Ok(Modulator::Trellis(Box::new(TrellisSdm::new(def, dsd_rate)?)))
+            if gated {
+                Ok(Modulator::TrellisV2(Box::new(TrellisV2::new(def, dsd_rate)?)))
+            } else {
+                Ok(Modulator::Trellis(Box::new(TrellisSdm::new(def, dsd_rate)?)))
+            }
+        } else if gated {
+            Ok(Modulator::EfLa(Box::new(EfLookaheadSdm::new(def, dsd_rate)?)))
         } else {
             Ok(Modulator::Ef(ErrorFeedbackSdm::new(def, dsd_rate)?))
         }
@@ -455,21 +1134,27 @@ impl Modulator {
     pub fn max_input(&self) -> f64 {
         match self {
             Modulator::Ef(m) => m.max_input(),
+            Modulator::EfLa(m) => m.max_input(),
             Modulator::Trellis(m) => m.max_input(),
+            Modulator::TrellisV2(m) => m.max_input(),
         }
     }
 
     pub fn process(&mut self, input: &[f64], bytes: &mut Vec<u8>) {
         match self {
             Modulator::Ef(m) => m.process(input, bytes),
+            Modulator::EfLa(m) => m.process(input, bytes),
             Modulator::Trellis(m) => m.process(input, bytes),
+            Modulator::TrellisV2(m) => m.process(input, bytes),
         }
     }
 
     pub fn metrics(&self) -> SdmMetrics {
         match self {
             Modulator::Ef(m) => m.metrics,
+            Modulator::EfLa(m) => m.metrics,
             Modulator::Trellis(m) => m.metrics,
+            Modulator::TrellisV2(m) => m.metrics,
         }
     }
 }

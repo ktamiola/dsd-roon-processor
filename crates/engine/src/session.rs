@@ -229,6 +229,14 @@ fn open_dac(cfg: &Config, rate: u32) -> anyhow::Result<Dac> {
         hwp.set_period_size_near(cfg.alsa.out_period_frames as i64, ValueOr::Nearest)?;
         hwp.set_buffer_size_near((cfg.alsa.out_period_frames * cfg.alsa.out_periods) as i64)?;
         pcm.hw_params(&hwp)?;
+        // A DAC limited to a lower rate would otherwise play slowed-down
+        // audio: "Nearest" accepts whatever the hardware offers.
+        let got = hwp.get_rate()?;
+        anyhow::ensure!(
+            got == rate,
+            "DAC does not support {rate} Hz (offered {got} Hz); \
+             for a 192 kHz-limited DAC set pcm_rate = \"x4\""
+        );
         period = hwp.get_period_size()? as usize;
         buffer = hwp.get_buffer_size()? as usize;
     }
@@ -242,6 +250,76 @@ fn open_dac(cfg: &Config, rate: u32) -> anyhow::Result<Dac> {
         sink: Sink::Alsa(pcm),
         rate,
         period,
+    })
+}
+
+/// The ALSA card name behind a device string ("hw:CARD=Decoder,DEV=0" ->
+/// "MA-3 DAC with MQA Decoder"); None for file sinks and lookup failures.
+pub fn card_display_name(device: &str) -> Option<String> {
+    if device.starts_with("file:") {
+        return None;
+    }
+    // "hw:CARD=Decoder,DEV=0" -> ctl name "hw:CARD=Decoder".
+    let ctl_name = device.split(',').next().unwrap_or(device);
+    let ctl = alsa::ctl::Ctl::new(ctl_name, false).ok()?;
+    let info = ctl.card_info().ok()?;
+    info.get_name().ok().map(|s| s.to_string())
+}
+
+/// What a DAC accepts, for `dsd-engine --probe-dac` and the setup script:
+/// S32_LE support and each engine output rate, probed with fresh hw params
+/// so one refusal does not taint the next test.
+pub fn probe_dac_json(device: &str) -> serde_json::Value {
+    use serde_json::json;
+    let pcm = match PCM::new(device, Direction::Playback, false) {
+        Ok(p) => p,
+        Err(e) => {
+            return json!({
+                "device": device,
+                "ok": false,
+                "error": format!("cannot open {device}: {e}"),
+                "hint": "if dsd-engine is running it holds the DAC: sudo systemctl stop dsd-engine",
+            });
+        }
+    };
+    let s32 = (|| -> anyhow::Result<()> {
+        let hwp = HwParams::any(&pcm)?;
+        hwp.set_channels(2)?;
+        hwp.set_format(Format::S32LE)?;
+        Ok(())
+    })()
+    .is_ok();
+    let mut rates = serde_json::Map::new();
+    let mut max_rate = 0u32;
+    for rate in [44_100u32, 176_400, 192_000, 352_800, 384_000, 705_600, 768_000] {
+        let ok = (|| -> anyhow::Result<bool> {
+            let hwp = HwParams::any(&pcm)?;
+            hwp.set_channels(2)?;
+            if s32 {
+                hwp.set_format(Format::S32LE)?;
+            }
+            hwp.set_rate(rate, ValueOr::Nearest)?;
+            Ok(hwp.get_rate()? == rate)
+        })()
+        .unwrap_or(false);
+        if ok {
+            max_rate = max_rate.max(rate);
+        }
+        rates.insert(rate.to_string(), serde_json::Value::Bool(ok));
+    }
+    let r = |v: u32| rates.get(&v.to_string()).and_then(|v| v.as_bool()).unwrap_or(false);
+    json!({
+        "device": device,
+        "ok": true,
+        "card_name": card_display_name(device),
+        "s32_le": s32,
+        "rates": rates,
+        "max_rate": max_rate,
+        // The engine's PCM output rates per family multiplier.
+        "pcm_x8": r(352_800) && r(384_000),
+        "pcm_x4": r(176_400) && r(192_000),
+        // DSD over DoP needs the carrier PCM rate.
+        "dop": { "dsd64": r(176_400), "dsd128": r(352_800) },
     })
 }
 
@@ -318,6 +396,8 @@ fn output_main(
     let mut last_dropouts = dropouts(&metrics);
 
     let mut dac: Option<Dac> = None;
+    // Coalesced "DAC open failed" event: (message, event seq).
+    let mut open_err: Option<(String, u64)> = None;
     let mut idle_rate = initial_rate;
     let mut idle_dop = initial_dop;
     let mut idle_dirty = false;
@@ -403,8 +483,24 @@ fn output_main(
                 Ok(d) => {
                     resync_left = d.rate as usize * RESYNC_MS / 1000;
                     dac = Some(d);
+                    if let Some((_, seq)) = open_err.take() {
+                        metrics.events.amend(seq, None, 0);
+                        metrics.events.push("engine", "DAC opened after earlier open failures");
+                    }
                 }
                 Err(e) => {
+                    // Surface it in the extension's event log, coalesced so
+                    // the 1 s retry loop does not flood the ring.
+                    let msg = format!("DAC open failed ({}): {e}", cfg.devices.playback);
+                    match &open_err {
+                        Some((m, seq)) if *m == msg => {
+                            metrics.events.amend(*seq, None, 1);
+                        }
+                        _ => {
+                            let seq = metrics.events.push("error", msg.clone());
+                            open_err = Some((msg, seq));
+                        }
+                    }
                     tracing::error!("DAC open failed: {e}; retrying in 1s");
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     continue;

@@ -156,3 +156,64 @@ inside a PCM session, and 100 ms seek gaps of DSD silence and of zero bytes:
 -22.979 dBFS everywhere (-23 expected), SNR 119 dB (DSD64) and 152 dB (DSD128
 up, the 24-bit output floor), crosstalk below -167 dB, no sample step above
 1.01x the tones' natural slope.
+
+# CPU dispatch tiers (0.5.0, Ubuntu package)
+
+The Ubuntu package ships one portable binary per architecture; `cpu_dispatch!`
+compiles the hot fallback bodies once per tier (`x86-64-v4` = the AVX-512
+kernel subset, `x86-64-v3` = AVX2+FMA, base = the build's own baseline; NEON
+is the aarch64 baseline) and the detected CPU picks at runtime. Without it, a
+portable `x86-64-v2` build turns every `f64::mul_add` outside the hand
+kernels into a libm call: the look-ahead modulator collapsed from 31x to
+2.1x realtime (last column below). Same machine and method as above (Ryzen 5
+7600X3D, idle engine, pinned to core 4, medians); raw data in
+`cpu-dispatch/`; engine processing speed per config:
+
+| config | znver4 native (0.4.0) | znver4 + dispatch | portable v2 + dispatch | tier v3 (forced) | tier v2/base (forced) | portable v2, no dispatch |
+|---|---|---|---|---|---|---|
+| dsd128-352k8-sinc-crfb7 | 26.3x | 24.9x | 24.7x | 15.2x | 1.4x | 2.0x |
+| dsd128-44k-apomp-crfb9 | 23.8x | 22.9x | 22.8x | 13.6x | 1.2x | 1.6x |
+| dsd128-44k-sinc-crfb7 | 26.3x | 26.0x | 24.9x | 5.0x | 1.4x | 2.6x |
+| dsd128-44k-sinc-crfb7-silence | 26.3x | 25.6x | 24.3x | 5.0x | 1.6x | 2.0x |
+| dsd128-44k-sinc-trellis7-m16 | 2.5x | 2.1x | 2.5x | 0.6x | 0.3x | 2.5x |
+| dsd128-44k-sinc-trellis7-m4 | 4.9x | 4.9x | 4.9x | 1.4x | 0.7x | 4.9x |
+| dsd128-48k-sinc-crfb7 | 25.1x | 26.1x | 24.9x | 5.0x | 1.4x | 2.1x |
+| dsd64-44k-sinc-crfb7 | 51.7x | 51.4x | 47.8x | 5.0x | 1.6x | 4.1x |
+| pcm-44k-apomp | 334.5x | 335.1x | 329.4x | 13.6x | 3.7x | 325.8x |
+| pcm-44k-apomp-rcfir | 268.0x | 270.4x | 261.1x | 13.4x | 3.7x | 261.5x |
+| pcm-96k-apomp | 307.3x | 306.8x | 299.6x | 12.5x | 3.4x | 300.2x |
+
+Readings, and the decisions taken:
+
+- **Byte identity holds everywhere.** `exact`-mode checksums are identical
+  across the pre-macro znver4 build, the macro'd znver4 build and the
+  portable v2 build on all 11 configs, and `tests/cpu_dispatch.rs` forces
+  every tier and compares whole streams plus modulator state (`mul_add` is a
+  fused multiply-add in hardware and in libm, so tiers can only differ in
+  speed).
+- **The dispatch recovers the portable build.** v2 + dispatch lands at
+  93-100% of the pre-macro znver4 native build per config (`exact` mode:
+  96-100%). The residual few percent on the look-ahead-modulator configs is
+  znver4 instruction scheduling that a baseline-v2 build cannot ask LLVM
+  for, plus run-to-run boost variance (the trellis7-m16 0.85x outlier is the
+  same AVX-512 kernel in all four builds and reads 2.5x in three of them).
+- **The amd64 package therefore ships both builds.** `dsd-engine-launch`
+  execs the znver4-native build on AMD family 25+ CPUs with AVX-512 VBMI
+  (Zen 4/5) and the portable build everywhere else; `DSD_ZNVER4=0` forces
+  portable. Intel AVX-512 parts run the portable build's v4 tier: same
+  kernels, generic scheduling.
+- **Tier v3 (AVX2+FMA x86: Zen 1-3, Intel desktops) reproduces the
+  pre-kernel engine almost exactly** (13.6x PCM, 5.0x DSD128 — the 0.2.0
+  baseline column of the first table): the hand kernels need v4, everything
+  else compiles to the same FMA code the old znver4 build ran. PCM mode has
+  20x headroom in realtime terms; DSD128 output works with the crfb
+  modulators; the trellis modulators need tier v4.
+- **Tier v2/base (pre-AVX2 x86) is the floor**: PCM 3.4-3.7x realtime (fine
+  for playback), DSD128 output marginal at 1.2-1.6x, trellis unusable. The
+  packaged amd64 binary's compiled baseline is x86-64-v2, so this column is
+  what such machines actually run.
+- arm64 runs the NEON baseline tier; the full dsp-core suite passes on
+  Apple Silicon and under QEMU in CI, but no realtime speed has been
+  measured on real ARM boards yet. Hand-written AVX2 and NEON kernels for
+  the stage-1 resampler and halfbands are the follow-up; they slot into the
+  macro as `x86_v3 =>` / `neon =>` arms.

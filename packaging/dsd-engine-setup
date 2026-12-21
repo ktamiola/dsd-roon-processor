@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# dsd-engine-setup: pick the DAC, write the engine config, and start the
+# DSD engine + Roon extension. Re-runnable.
+#
+#   sudo dsd-engine-setup                 interactive
+#   sudo dsd-engine-setup --dac Decoder   pick a card by ALSA id (or hw:... device)
+#   sudo dsd-engine-setup --share         also set up the SMB room-correction inbox
+#   sudo dsd-engine-setup --yes           no prompts (needs --dac unless one DAC exists)
+set -euo pipefail
+
+ENGINE=/opt/dsd-engine/bin/dsd-engine-launch
+TOOL=/opt/dsd-engine/bin/dsd-tool-launch
+CONF=/etc/dsd-engine/engine.toml
+SHARE_SRC=/opt/dsd-engine/share/samba/dsd-engine.conf
+DAC_ARG=""
+DO_SHARE=0
+YES=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dac) DAC_ARG="${2:?--dac needs a card id or ALSA device}"; shift ;;
+        --dac=*) DAC_ARG="${1#--dac=}" ;;
+        --share) DO_SHARE=1 ;;
+        --yes|-y) YES=1 ;;
+        -h|--help)
+            sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "run with sudo" >&2
+    exit 1
+fi
+[ -x "$ENGINE" ] || { echo "$ENGINE missing — is the dsd-engine package installed?" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 is required (apt install python3)" >&2; exit 1; }
+
+say() { printf '%s\n' "$*"; }
+ask_yn() { # ask_yn "question" default_yes
+    [ "$YES" = 1 ] && return 0
+    local q="$1" a
+    read -r -p "$q [Y/n] " a
+    case "$a" in n|N|no|NO) return 1 ;; *) return 0 ;; esac
+}
+
+# ------------------------------------------------------------ CPU profile
+say "=== CPU"
+"$TOOL" cpu || true
+say ""
+
+# -------------------------------------------------------------- snd-aloop
+if ! modprobe snd-aloop 2>/dev/null; then
+    say "ERROR: the snd-aloop kernel module is unavailable."
+    say "       sudo apt install linux-modules-extra-$(uname -r)   and re-run."
+    exit 1
+fi
+
+# ------------------------------------------------------------- pick a DAC
+say "=== DACs on this machine"
+declare -a IDS DESCS
+while IFS= read -r line; do
+    n="${line%%:*}"; n="${n// /}"
+    id=$(cat "/proc/asound/card$n/id" 2>/dev/null) || continue
+    [ "$id" = "Loopback" ] && continue
+    # Playback-capable cards only.
+    ls "/proc/asound/card$n"/pcm*p >/dev/null 2>&1 || continue
+    desc="${line#*- }"
+    IDS+=("$id"); DESCS+=("$desc")
+    say "  [${#IDS[@]}] $id — $desc"
+done < <(grep -E '^\s*[0-9]+ \[' /proc/asound/cards)
+
+DEVICE=""
+case "$DAC_ARG" in
+    hw:*|plughw:*|file:*) DEVICE="$DAC_ARG" ;;
+    "")
+        if [ "${#IDS[@]}" -eq 0 ]; then
+            say "no playback cards found (is the DAC plugged in and powered?)"; exit 1
+        elif [ "${#IDS[@]}" -eq 1 ]; then
+            say "  (only one choice)"
+            DEVICE="hw:CARD=${IDS[0]},DEV=0"
+        elif [ "$YES" = 1 ]; then
+            say "several DACs and no --dac given"; exit 2
+        else
+            read -r -p "which one? [1-${#IDS[@]}] " pick
+            [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "${#IDS[@]}" ] \
+                || { say "bad choice"; exit 2; }
+            DEVICE="hw:CARD=${IDS[$((pick - 1))]},DEV=0"
+        fi
+        ;;
+    *)
+        for id in "${IDS[@]}"; do
+            if [ "$id" = "$DAC_ARG" ]; then DEVICE="hw:CARD=$id,DEV=0"; fi
+        done
+        [ -n "$DEVICE" ] || { say "--dac $DAC_ARG matches no playback card id"; exit 2; }
+        ;;
+esac
+say "using $DEVICE"
+say ""
+
+# The engine holds the DAC while it runs: release it for the probe.
+WAS_ACTIVE=0
+if [ -d /run/systemd/system ] && systemctl is-active --quiet dsd-engine.service; then
+    WAS_ACTIVE=1
+    say "stopping dsd-engine for the probe (restarted at the end)..."
+    systemctl stop dsd-engine.service
+fi
+
+# ------------------------------------------------------------------ probe
+say "=== probing $DEVICE"
+PROBE_JSON="$("$ENGINE" --probe-dac "$DEVICE")"
+eval "$(PROBE_JSON="$PROBE_JSON" python3 - <<'PY'
+import json, os, shlex
+
+p = json.loads(os.environ["PROBE_JSON"])
+b = lambda x: "1" if x else "0"
+dop = p.get("dop") or {}
+print("P_OK=" + b(p.get("ok")))
+print("P_ERR=" + shlex.quote(p.get("error") or ""))
+print("P_S32=" + b(p.get("s32_le")))
+print("P_X8=" + b(p.get("pcm_x8")))
+print("P_X4=" + b(p.get("pcm_x4")))
+print("P_MAX=" + str(p.get("max_rate", 0)))
+print("P_NAME=" + shlex.quote(p.get("card_name") or ""))
+print("P_DOP64=" + b(dop.get("dsd64")))
+print("P_DOP128=" + b(dop.get("dsd128")))
+PY
+)"
+
+if [ "$P_OK" != 1 ]; then
+    say "probe failed: $P_ERR"
+    exit 1
+fi
+if [ "$P_S32" != 1 ]; then
+    say "ERROR: $DEVICE does not accept S32_LE samples; the engine cannot drive it."
+    exit 1
+fi
+PCM_RATE=""
+if [ "$P_X8" = 1 ]; then
+    PCM_RATE="x8"
+    say "ok: S32_LE, up to $P_MAX Hz -> PCM output at 352.8 / 384 kHz (x8)"
+elif [ "$P_X4" = 1 ]; then
+    PCM_RATE="x4"
+    say "ok: S32_LE, up to $P_MAX Hz -> PCM output at 176.4 / 192 kHz (x4; this DAC stops below 352.8 kHz)"
+else
+    say "ERROR: $DEVICE accepts neither 352.8/384 kHz nor 176.4/192 kHz; the engine cannot drive it."
+    exit 1
+fi
+if [ "$P_DOP128" = 1 ]; then
+    say "DSD over DoP: dsd64 and dsd128 output modes available"
+elif [ "$P_DOP64" = 1 ]; then
+    say "DSD over DoP: dsd64 output mode available (dsd128 needs 352.8 kHz)"
+else
+    say "DSD over DoP: not available (PCM mode only)"
+fi
+DAC_NAME="$P_NAME"
+say ""
+
+# --------------------------------------------------------- write the config
+say "=== $CONF"
+DEVICE="$DEVICE" DAC_NAME="$DAC_NAME" PCM_RATE="$PCM_RATE" CONF="$CONF" python3 - <<'PYEOF'
+import os, re
+
+conf = os.environ["CONF"]
+sets = {
+    "playback": os.environ["DEVICE"],
+    "dac_name": os.environ["DAC_NAME"],
+    "pcm_rate": os.environ["PCM_RATE"],
+}
+with open(conf) as f:
+    lines = f.readlines()
+
+done = set()
+for i, line in enumerate(lines):
+    m = re.match(r"^(\s*)(playback|dac_name|pcm_rate)(\s*)=", line)
+    if not m:
+        continue
+    key = m.group(2)
+    comment = line.split("#", 1)
+    tail = ("  #" + comment[1].rstrip("\n")) if len(comment) > 1 else ""
+    lines[i] = f'{m.group(1)}{key}{m.group(3)}= "{sets[key]}"{tail}\n'
+    done.add(key)
+
+# Configs from before these keys existed: add them to their sections.
+def insert_after(prefix, text):
+    for i, line in enumerate(lines):
+        if line.startswith(prefix):
+            lines.insert(i + 1, text)
+            return True
+    return False
+
+if "dac_name" not in done:
+    insert_after("playback", f'dac_name     = "{sets["dac_name"]}"\n')
+if "pcm_rate" not in done:
+    insert_after("pcm_headroom_db", f'pcm_rate = "{sets["pcm_rate"]}"\n')
+
+with open(conf + ".tmp", "w") as f:
+    f.writelines(lines)
+os.replace(conf + ".tmp", conf)
+print(f'playback = "{sets["playback"]}", dac_name = "{sets["dac_name"]}", pcm_rate = "{sets["pcm_rate"]}"')
+PYEOF
+chown dsdengine:audio "$CONF" 2>/dev/null || true
+
+# ------------------------------------------------------------- DAC udev rule
+CARD_ID="${DEVICE#hw:CARD=}"; CARD_ID="${CARD_ID%%,*}"
+if [ "$CARD_ID" != "$DEVICE" ] && [ -n "$CARD_ID" ]; then
+    say "=== udev: desktop audio keeps off $CARD_ID (the engine owns it)"
+    cat > /etc/udev/rules.d/90-dsd-engine-dac.rules <<RULE
+# Written by dsd-engine-setup: the DSD engine owns this DAC.
+SUBSYSTEM=="sound", KERNEL=="card*", ATTR{id}=="$CARD_ID", ENV{PULSE_IGNORE}="1", ENV{ACP_IGNORE}="1"
+RULE
+    udevadm control --reload >/dev/null 2>&1 || true
+    udevadm trigger --subsystem-match=sound --action=change >/dev/null 2>&1 || true
+fi
+
+# ------------------------------------------------------------- Roon nearby?
+if ! { [ -d /opt/RoonServer ] || systemctl list-unit-files 2>/dev/null | grep -qiE '^roon(server|bridge)'; }; then
+    say "NOTE: no Roon Server/Bridge detected on this machine. The engine captures"
+    say "      from this machine's ALSA loopback, so Roon must play into it here."
+fi
+
+# ------------------------------------------------------------------ SMB share
+if [ "$DO_SHARE" = 1 ]; then
+    say "=== SMB room-correction inbox"
+    if ! command -v smbd >/dev/null 2>&1; then
+        if ask_yn "samba is not installed. Install it now?"; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends samba >/dev/null
+        else
+            say "skipping the share (install samba and re-run with --share)"
+            DO_SHARE=0
+        fi
+    fi
+fi
+if [ "$DO_SHARE" = 1 ]; then
+    install -m644 "$SHARE_SRC" /etc/samba/dsd-engine.conf
+    if ! grep -q "dsd-engine-setup share include" /etc/samba/smb.conf 2>/dev/null; then
+        if [ -s /etc/samba/smb.conf ]; then
+            say "NOTE: appending an include to the existing smb.conf; it adds guest mapping"
+            say "      ('map to guest = Bad User') server-wide for the Finder drop folder."
+        fi
+        printf '\n# dsd-engine-setup share include\ninclude = /etc/samba/dsd-engine.conf\n' >> /etc/samba/smb.conf
+    fi
+    testparm -s >/dev/null
+    systemctl enable --now smbd >/dev/null 2>&1 || true
+    systemctl restart smbd >/dev/null 2>&1 || true
+    if command -v avahi-daemon >/dev/null 2>&1; then
+        systemctl enable --now avahi-daemon >/dev/null 2>&1 || true
+    fi
+    say "share ready: smb://$(hostname -I 2>/dev/null | awk '{print $1}')/dsd-inbox (guest, LAN only)"
+fi
+
+# ---------------------------------------------------------------- services
+say "=== services"
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl enable dsd-engine.service roon-extension-dsd-engine.service >/dev/null 2>&1 || true
+    systemctl restart dsd-engine.service
+    systemctl restart roon-extension-dsd-engine.service
+    sleep 2
+    systemctl --no-pager --quiet is-active dsd-engine.service && say "dsd-engine: running" || say "dsd-engine: NOT RUNNING (journalctl -u dsd-engine)"
+    systemctl --no-pager --quiet is-active roon-extension-dsd-engine.service && say "extension: running" || say "extension: NOT RUNNING (journalctl -u roon-extension-dsd-engine)"
+else
+    say "systemd not running (container?): start /opt/dsd-engine/bin/dsd-engine manually"
+    [ "$WAS_ACTIVE" = 1 ] && say "note: dsd-engine was stopped for the probe"
+fi
+
+IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+say ""
+say "=== next, in the Roon app (two minutes)"
+say "  1. Settings -> Audio: under this server, enable 'Loopback PCM' (hw:CARD=Loopback,DEV=0)"
+say "     and name the zone after your DAC${DAC_NAME:+ (e.g. \"$DAC_NAME\")}."
+say "  2. Disable the direct zone of the DAC itself (the engine owns it now)."
+say "  3. Zone Device Setup: DSP off, max sample rate/bit depth at defaults,"
+say "     DSD Playback Strategy: Native (the engine decodes DSD itself)."
+say "  4. Settings -> Extensions: enable 'DSD Engine' (settings + room correction)."
+say ""
+say "dashboard: http://${IP:-<server-ip>}:8088    engine log: journalctl -u dsd-engine -f"

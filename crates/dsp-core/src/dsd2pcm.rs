@@ -390,13 +390,7 @@ impl Dec2 {
             }
             done = octets;
         }
-        for k in done..count {
-            let y = match &self.kind {
-                Dec2Kind::Halfband { g } => halfband_one(g, &self.e, &self.o, ei + k),
-                Dec2Kind::Fir { h } => fir_one(h, &self.e, &self.o, ei + k),
-            };
-            out.push(y);
-        }
+        dec2_tail(&self.kind, &self.e, &self.o, ei, done, count, out);
         self.next_n += count as i64;
         // Compact: keep the history the next output needs.
         let keep_from = self.next_n - (self.te - 1).max(self.to) as i64;
@@ -452,8 +446,35 @@ impl Dec2 {
     }
 }
 
+crate::simd::cpu_dispatch! {
+    /// Portable decimator outputs `from..count`, compiled per CPU tier
+    /// (hardware FMA on x86 v3/v4, NEON baseline on ARM); the AVX-512 kernels
+    /// cover whole octets first. An AVX2 / NEON kernel would slot in here as
+    /// an `x86_v3 =>` / `neon =>` arm.
+    fn dec2_tail(
+        kind: &Dec2Kind,
+        e: &[f64],
+        o: &[f64],
+        ei: usize,
+        from: usize,
+        count: usize,
+        out: &mut Vec<f64>,
+    ) {
+        _ => {
+            for k in from..count {
+                let y = match kind {
+                    Dec2Kind::Halfband { g } => halfband_one(g, e, o, ei + k),
+                    Dec2Kind::Fir { h } => fir_one(h, e, o, ei + k),
+                };
+                out.push(y);
+            }
+        }
+    }
+}
+
 /// Scalar halfband output; `ei` indexes e[n] in the history arrays.
-#[inline]
+/// `inline(always)`: embedded in the per-tier clones of `dec2_tail`.
+#[inline(always)]
 fn halfband_one(g: &[f64], e: &[f64], o: &[f64], ei: usize) -> f64 {
     let p = g.len();
     let mut acc = 0.5 * o[ei - p];
@@ -465,7 +486,8 @@ fn halfband_one(g: &[f64], e: &[f64], o: &[f64], ei: usize) -> f64 {
 }
 
 /// Scalar FIR output, taps in order: h[2t] x e[n-t], h[2t+1] x o[n-t-1].
-#[inline]
+/// `inline(always)`: embedded in the per-tier clones of `dec2_tail`.
+#[inline(always)]
 fn fir_one(h: &[f64], e: &[f64], o: &[f64], ei: usize) -> f64 {
     let mut acc = 0.0f64;
     for (i, &hi) in h.iter().enumerate() {

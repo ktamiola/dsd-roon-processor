@@ -1,0 +1,168 @@
+# Build the dsd-engine Ubuntu packages (amd64 + arm64), test that they
+# install on Ubuntu 22.04 / 24.04 / 26.04 (arm64 under QEMU), run the arm64
+# code tests, and publish a GitHub pre-release on version tags.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build ${{ matrix.arch }} (ubuntu 22.04 container)
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Container prerequisites
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            curl ca-certificates git xz-utils
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build the package
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          packaging/build-deb.sh --install-build-deps --arch ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: |
+            dist/*.deb
+            dist/*.sha256
+          if-no-files-found: error
+
+  install-test:
+    name: install ubuntu ${{ matrix.release }} ${{ matrix.arch }}
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ["22.04", "24.04", "26.04"]
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: dist
+      - name: Set up QEMU
+        if: matrix.arch == 'arm64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - name: Install, exercise, remove, purge
+        run: |
+          docker run --rm --platform linux/${{ matrix.arch }} \
+            -v "$PWD/dist:/dist" ubuntu:${{ matrix.release }} bash -ec '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -q
+              apt-get install -y -q /dist/*.deb
+              echo "=== binaries"
+              /opt/dsd-engine/bin/dsd-engine --version
+              dsd-tool cpu
+              dsd-tool cpu --threads
+              echo "=== bundled node"
+              /opt/dsd-engine/node/bin/node --version
+              /opt/dsd-engine/node/bin/node --check /opt/dsd-engine/extension/app.js
+              test -d /opt/dsd-engine/extension/node_modules/node-roon-api
+              echo "=== config written by postinst"
+              test -f /etc/dsd-engine/engine.toml
+              grep -q "^\[threads\]" /etc/dsd-engine/engine.toml
+              id dsdengine
+              echo "=== setup script is callable"
+              dsd-engine-setup --help
+              echo "=== remove + purge"
+              apt-get remove -y -q dsd-engine
+              apt-get install -y -q /dist/*.deb
+              apt-get purge -y -q dsd-engine
+              test ! -e /etc/dsd-engine/engine.toml
+              echo "OK ubuntu ${{ matrix.release }} ${{ matrix.arch }}"
+            '
+
+  arm64-tests:
+    name: arm64 code tests (QEMU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cross toolchain + QEMU user mode
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gcc-aarch64-linux-gnu qemu-user
+          rustup target add aarch64-unknown-linux-gnu
+      - name: dsp-core unit tests + cross-tier identity (aarch64)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+        run: |
+          cargo test --locked --release --target aarch64-unknown-linux-gnu -p dsp-core --lib
+          cargo test --locked --release --target aarch64-unknown-linux-gnu -p dsp-core --test cpu_dispatch
+      - name: dsd-tool render/analyze smoke (aarch64)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --locked --release --target aarch64-unknown-linux-gnu -p dsd-tool
+          qemu-aarch64 -L /usr/aarch64-linux-gnu \
+            target/aarch64-unknown-linux-gnu/release/dsd-tool analyze \
+            --rate 44100 --seconds 1 --mode dsd64 --modulator crfb7 \
+            --modulator-dir modulators | tee analyze.json
+          python3 - <<'EOF'
+          import json
+          d = json.load(open("analyze.json"))
+          snr = d["snr_db"]
+          assert snr > 100, f"aarch64 analyze SNR {snr} dB"
+          print(f"aarch64 DSD64 SNR: {snr:.1f} dB")
+          EOF
+
+  release:
+    name: publish pre-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, install-test, arm64-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: deb-*
+          merge-multiple: true
+          path: dist
+      - name: Create the GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'EOF'
+          Pre-release Ubuntu packages (amd64 + arm64), built on Ubuntu 22.04;
+          they install on Ubuntu 22.04, 24.04 and 26.04.
+
+          Install:
+
+          ```
+          sudo apt install ./dsd-engine_*_$(dpkg --print-architecture).deb
+          sudo dsd-engine-setup            # pick the DAC, write the config, start
+          sudo dsd-engine-setup --share    # optional: SMB inbox for REW exports
+          ```
+
+          Then in Roon: enable the "Loopback PCM" zone, disable the DAC's
+          direct zone, set DSD Playback Strategy to Native, and pair the
+          "DSD Engine" extension (Settings -> Extensions).
+
+          CPU support is selected at runtime: AVX-512 kernels on AMD Zen 4/5
+          and AVX-512 Intel parts, AVX2+FMA code on other x86-64, NEON on
+          arm64. `dsd-tool cpu` shows what this machine gets. SHA-256 sums
+          are attached.
+          EOF
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --title "dsd-engine $GITHUB_REF_NAME (pre-release)" \
+            --notes-file notes.md \
+            dist/*.deb dist/*.sha256

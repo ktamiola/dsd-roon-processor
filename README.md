@@ -72,6 +72,71 @@ branch-free AVX-512 trellis (bitonic keyed selection, states in registers).
   `node --test test/` runs its suite.
 - `deploy/` - config, systemd units, `deploy.sh`, `setup-share.sh` (SMB
   inbox), `soak.py`.
+- `packaging/` - the Ubuntu package: `build-deb.sh`, maintainer scripts,
+  `dsd-engine-setup`, generic systemd units (see
+  [Install on Ubuntu](#install-on-ubuntu-pre-release)).
+
+## Install on Ubuntu (pre-release)
+
+Downloadable packages for any Roon server with a USB DAC — not just this
+one. `dsd-engine_<version>_amd64.deb` and `..._arm64.deb` are published as
+GitHub pre-releases, built on Ubuntu 22.04 so they install on 22.04, 24.04
+and 26.04:
+
+```
+sudo apt install ./dsd-engine_*_$(dpkg --print-architecture).deb
+sudo dsd-engine-setup            # pick the DAC, write the config, start
+sudo dsd-engine-setup --share    # optional: SMB drop folder for REW exports
+```
+
+The setup probes the chosen DAC with the engine's own ALSA code: it requires
+S32_LE, picks 352.8/384 kHz output (or 176.4/192 kHz for 192 k-limited DACs,
+`pcm_rate = "x4"`), and reports which DSD-over-DoP modes the DAC can take.
+Then do the [one-time Roon setup](#one-time-roon-setup-two-minutes-in-the-roon-app);
+the zone name to enable is `Loopback PCM`.
+
+**CPU support is picked at runtime** (`dsd-tool cpu` shows the decision for
+a machine). One portable binary carries every tier; `cpu_dispatch!` in
+`crates/dsp-core/src/simd/mod.rs` compiles the hot paths once per tier and
+the detected CPU selects:
+
+| tier | CPUs | what runs |
+|---|---|---|
+| v4 | AMD Zen 4/5, AVX-512 Intel (Ice Lake+, Sapphire Rapids) | the hand-written AVX-512 kernels and asm block (full speed, as measured above) |
+| v3 | AMD Zen 1-3, Intel 12th-gen+ and most x86 desktops | AVX2+FMA compiled paths (no hand kernels yet) |
+| v2 | older x86-64 | baseline compiled code |
+| neon | arm64 (Pi 5, Ampere, Apple under Linux) | NEON/FMA baseline compiled code |
+
+`DSD_CPU_TIER=v4|v3|v2|neon` caps the tier for A/B runs the way
+`DSD_KERNELS` picks kernel modes. Every tier is byte-identical (enforced by
+`cargo test -p dsp-core --test cpu_dispatch`); the tiers differ only in
+speed. arm64 passes the full test suite (natively on Apple Silicon and under
+QEMU in CI) but realtime speed has not been measured on real ARM boards yet,
+and the v3/neon tiers still run compiled code — hand-written AVX2/NEON
+kernels are the planned follow-up and slot into the same macro.
+
+The package layout differs from the hand deploy: binaries and the bundled
+Node.js live in `/opt/dsd-engine/`, modulator tables in
+`/opt/dsd-engine/share/modulators/`, units in `/usr/lib/systemd/system/`,
+and the extension (with its Roon pairing token) runs out of
+`/var/lib/dsd-engine/extension/`. `snd-aloop` is configured with `index=-2`
+(any free slot) instead of a fixed index. Config stays in
+`/etc/dsd-engine/engine.toml` with a `[threads]` table generated from the
+machine's topology (SMT siblings skipped, Intel E-cores and ARM little cores
+avoided, CPU 0 left to the OS and Roon).
+
+### Building the package
+
+- `packaging/build-deb.sh --arch amd64|arm64 [--install-build-deps]` builds
+  `dist/dsd-engine_<version>_<arch>.deb` (arm64 cross-compiles; the amd64
+  binary targets the portable x86-64-v2 baseline).
+- `packaging/build-on-server.sh [host]` builds amd64 on the Roon server
+  (Ubuntu 26.04, so that package installs on 26.04 only) and copies it back
+  to `dist/`.
+- `.github/workflows/release.yml` builds both architectures in an Ubuntu
+  22.04 container, install-tests them on 22.04/24.04/26.04 (arm64 under
+  QEMU), runs the arm64 code tests, and publishes a GitHub pre-release on
+  `v*` tags.
 
 ### Upsampling filters
 
@@ -382,7 +447,11 @@ to 384 kHz the buffer held at 185 ms with one step in 150 s.
   One-time SMB inbox setup: `sudo deploy/setup-share.sh`.
 - Kernel rollback without a rebuild: add `Environment=DSD_KERNELS=scalar`
   (original code) or `exact` (byte-identical SIMD only) to
-  `dsd-engine.service`; `DSD_EF_ASM=0` disables just the asm modulator block.
+  `dsd-engine.service`; `DSD_EF_ASM=0` disables just the asm modulator block;
+  `DSD_CPU_TIER=v3|v2` caps the CPU dispatch tier (A/B of the portable paths).
+- CPU identification and the suggested `[threads]` layout for a machine:
+  `dsd-tool cpu [--threads|--json]`. What a DAC accepts (S32_LE, rates, DoP):
+  `dsd-engine --probe-dac hw:CARD=...,DEV=0` (used by `dsd-engine-setup`).
 - Benchmarks: `scripts/bench_matrix.sh <dsd-tool> <outdir> [--perf] [--snr]`
   (idle-gated, core-pinned), compared with `scripts/bench_compare.py`; DSD
   input: `dsd-tool bench-dsd --kernels auto|scalar`.

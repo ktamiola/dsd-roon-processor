@@ -130,22 +130,55 @@ impl RationalResampler {
             );
             return;
         }
-        loop {
-            let j = self.next_out * self.m as i64;
-            let i0 = j.div_euclid(self.l as i64);
-            if i0 >= self.written {
-                break;
+        produce_scalar(
+            &self.phases_rev,
+            &self.hist[..self.len],
+            self.base,
+            self.written,
+            &mut self.next_out,
+            self.l,
+            self.m,
+            t,
+            out,
+        );
+    }
+}
+
+crate::simd::cpu_dispatch! {
+    /// Portable output loop, compiled per CPU tier so `mul_add` stays one FMA
+    /// instruction (AMD Zen 1-3 and Intel via the v3 clone, ARM via the NEON
+    /// baseline). The grouped AVX-512 kernel takes over in `process` when it
+    /// was constructed; an AVX2 / NEON hand kernel would slot in here as an
+    /// `x86_v3 =>` / `neon =>` arm.
+    fn produce_scalar(
+        phases_rev: &[Vec<f64>],
+        hist: &[f64],
+        base: i64,
+        written: i64,
+        next_out: &mut i64,
+        l: usize,
+        m: usize,
+        t: usize,
+        out: &mut Vec<f64>,
+    ) {
+        _ => {
+            loop {
+                let j = *next_out * m as i64;
+                let i0 = j.div_euclid(l as i64);
+                if i0 >= written {
+                    break;
+                }
+                let q = j.rem_euclid(l as i64) as usize;
+                let start = (i0 - base) as usize + 1 - t;
+                let seg = &hist[start..start + t];
+                let ph = &phases_rev[q];
+                let mut acc = 0.0f64;
+                for (a, b) in seg.iter().zip(ph.iter()) {
+                    acc = a.mul_add(*b, acc);
+                }
+                out.push(acc);
+                *next_out += 1;
             }
-            let q = j.rem_euclid(self.l as i64) as usize;
-            let start = (i0 - self.base) as usize + 1 - t;
-            let seg = &self.hist[start..start + t];
-            let ph = &self.phases_rev[q];
-            let mut acc = 0.0f64;
-            for (a, b) in seg.iter().zip(ph.iter()) {
-                acc = a.mul_add(*b, acc);
-            }
-            out.push(acc);
-            self.next_out += 1;
         }
     }
 }

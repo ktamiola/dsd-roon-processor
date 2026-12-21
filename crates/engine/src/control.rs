@@ -306,6 +306,16 @@ fn status(shared: &Arc<Shared>) -> Value {
             "source": kern_source,
             "avx512": dsp_core::simd::have_avx512(),
         },
+        "cpu": {
+            "vendor": dsp_core::simd::cpu::profile().vendor.name(),
+            "uarch": dsp_core::simd::cpu::profile().uarch,
+            "model": dsp_core::simd::cpu::profile().brand,
+            "tier": dsp_core::simd::cpu::tier().id(),
+        },
+        "dac": {
+            "name": shared.dac_name,
+            "device": shared.cfg.devices.playback,
+        },
         "keep_dac_open": st.keep_dac_open,
         "headroom_db": m.headroom_cdb.load(Ordering::Relaxed) as f64 / 100.0,
         "rc": m.rc_info.lock().unwrap().clone(),

@@ -1,0 +1,4 @@
+# Keep desktop audio servers off the DSD engine's loopback cable.
+# PULSE_IGNORE: PulseAudio; ACP_IGNORE: PipeWire's ALSA card profiles.
+# (dsd-engine-setup writes a second rule for the chosen DAC card.)
+SUBSYSTEM=="sound", KERNEL=="card*", ATTR{id}=="Loopback", ENV{PULSE_IGNORE}="1", ENV{ACP_IGNORE}="1"

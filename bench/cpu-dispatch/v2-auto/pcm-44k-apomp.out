@@ -1,0 +1,50 @@
+{
+  "audio_seconds": 4.0,
+  "back_rt": {
+    "max": 366.39159512336454,
+    "median": 365.7769568930027
+  },
+  "back_s": {
+    "median": 0.010935626,
+    "min": 0.010917281,
+    "runs": [
+      0.011232601,
+      0.010917281,
+      0.010920587,
+      0.011056035,
+      0.010935626
+    ]
+  },
+  "chain_rt_one_core": 172.32424391876359,
+  "checksum_fnv1a64": "9c6d8de06a455921",
+  "config": {
+    "filter": "apodizing-mp",
+    "kernels_requested": "auto",
+    "mode": "pcm",
+    "modulator": null,
+    "rate_in": 44100,
+    "rc": null,
+    "repeat": 5,
+    "seconds": 4.0,
+    "signal": "sine"
+  },
+  "front_rt": {
+    "max": 327.7664388799172,
+    "median": 325.82762252544103
+  },
+  "front_s": {
+    "median": 0.01227643,
+    "min": 0.012203812,
+    "runs": [
+      0.014222378,
+      0.013236349,
+      0.01227643,
+      0.012203812,
+      0.012206377
+    ]
+  },
+  "kernels": "mode=auto avx512=true simd=true gated=true",
+  "mid_samples": 1411200,
+  "out_units": 1411200,
+  "processing_speed": 325.82762252544103
+}

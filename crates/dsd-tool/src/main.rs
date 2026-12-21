@@ -160,6 +160,16 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         all_rates: bool,
     },
+    /// Print the CPU profile (vendor, microarchitecture, dispatch tier) and,
+    /// with --threads, the suggested [threads] engine.toml table.
+    Cpu {
+        /// Print only the suggested [threads] TOML table (for scripts).
+        #[arg(long, default_value_t = false)]
+        threads: bool,
+        /// JSON output (profile + suggested thread layout).
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 fn load_modulator(dir: &PathBuf, name: &str) -> anyhow::Result<ModulatorDef> {
@@ -629,6 +639,43 @@ fn main() -> anyhow::Result<()> {
             }
             let report = serde_json::json!({ "name": name, "rates": by_rate });
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Cmd::Cpu { threads, json } => {
+            use dsp_core::simd::cpu;
+            let p = cpu::profile();
+            let layout = cpu::suggest_threads();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "vendor": p.vendor.name(),
+                        "uarch": p.uarch,
+                        "model": p.brand,
+                        "tier": cpu::tier().id(),
+                        "max_tier": p.max_tier.id(),
+                        "avx512": dsp_core::simd::have_avx512(),
+                        "threads": {
+                            "io_core": layout.io_core,
+                            "worker_cores": layout.worker_cores,
+                            "sdm_cores": layout.sdm_cores,
+                        },
+                    }))?
+                );
+            } else if threads {
+                // Exactly the [threads] table (appended to engine.toml by
+                // the package's postinst).
+                print!("{}", layout.to_toml());
+            } else {
+                println!("{}", p.brand);
+                println!(
+                    "vendor: {}   uarch: {}   tier: {} (kernels: {})",
+                    p.vendor.name(),
+                    p.uarch,
+                    cpu::tier().id(),
+                    if dsp_core::simd::have_avx512() { "AVX-512" } else { "portable" },
+                );
+                println!("suggested {}", layout.to_toml().trim_end().replace('\n', "; "));
+            }
         }
     }
     Ok(())

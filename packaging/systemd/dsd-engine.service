@@ -1,0 +1,41 @@
+[Unit]
+Description=DSD engine (ALSA loopback -> upsampling/room correction -> USB DAC)
+After=sound.target
+Wants=sound.target
+
+[Service]
+Type=simple
+User=dsdengine
+Group=audio
+# The launcher picks the znver4-native build on AMD Zen 4/5 (amd64
+# package), the portable build elsewhere. DSD_ZNVER4=0 forces portable.
+ExecStart=/opt/dsd-engine/bin/dsd-engine-launch --config /etc/dsd-engine/engine.toml
+Environment=RUST_LOG=info
+
+# Thread placement comes from [threads] in /etc/dsd-engine/engine.toml
+# (written at install time from the machine's topology); the engine pins its
+# own threads, so no CPUAffinity is forced here.
+
+# snd-aloop moves the loopback with kernel timers; under `threadirqs` they
+# run in per-CPU ktimers/N threads at SCHED_FIFO 1, below any real-time
+# audio software (such as Roon's own threads). Raise them above it so the
+# cable keeps flowing while the player is busy. No-op without threadirqs.
+# Runs as root ("+").
+ExecStartPre=+/opt/dsd-engine/bin/ktimers-prio.sh 85 all
+
+# Realtime budget for the audio threads (per-thread priorities are set by the
+# engine itself: capture 72, output 74, workers 25, modulators 30).
+LimitRTPRIO=90
+LimitMEMLOCK=infinity
+LimitNICE=-20
+
+RuntimeDirectory=dsd-engine
+RuntimeDirectoryMode=0775
+StateDirectory=dsd-engine
+
+OOMScoreAdjust=-800
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

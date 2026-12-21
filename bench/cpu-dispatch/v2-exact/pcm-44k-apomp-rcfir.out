@@ -1,0 +1,50 @@
+{
+  "audio_seconds": 4.0,
+  "back_rt": {
+    "max": 366.5759696621728,
+    "median": 365.4451510224927
+  },
+  "back_s": {
+    "median": 0.010945555,
+    "min": 0.01091179,
+    "runs": [
+      0.011238342,
+      0.010969971,
+      0.010945555,
+      0.010928812,
+      0.01091179
+    ]
+  },
+  "chain_rt_one_core": 152.0530275810507,
+  "checksum_fnv1a64": "f52daf3cf8827d27",
+  "config": {
+    "filter": "apodizing-mp",
+    "kernels_requested": "exact",
+    "mode": "pcm",
+    "modulator": null,
+    "rate_in": 44100,
+    "rc": "/etc/dsd-engine/filters/demo-fir",
+    "repeat": 5,
+    "seconds": 4.0,
+    "signal": "sine"
+  },
+  "front_rt": {
+    "max": 261.25842566587096,
+    "median": 260.3987472997464
+  },
+  "front_s": {
+    "median": 0.015361057,
+    "min": 0.015310511,
+    "runs": [
+      0.017223095,
+      0.016172303,
+      0.015311844,
+      0.015361057,
+      0.015310511
+    ]
+  },
+  "kernels": "mode=exact avx512=true simd=true gated=false",
+  "mid_samples": 1409024,
+  "out_units": 1409024,
+  "processing_speed": 260.3987472997464
+}

@@ -1,0 +1,37 @@
+#!/bin/sh
+# postrm for dsd-engine.
+#
+# remove: disable the services.
+# purge:  delete the config and runtime state this package (or its setup
+#         script) created. Room-correction profiles, the SMB inbox and the
+#         dsdengine user are kept: they are the user's data.
+set -e
+
+case "$1" in
+    remove)
+        if [ -d /run/systemd/system ]; then
+            systemctl disable dsd-engine.service roon-extension-dsd-engine.service >/dev/null 2>&1 || true
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        ;;
+    purge)
+        rm -f /etc/dsd-engine/engine.toml
+        rmdir /etc/dsd-engine 2>/dev/null || true   # kept if filters/ remain
+        rm -rf /var/lib/dsd-engine
+        # Written by dsd-engine-setup:
+        rm -f /etc/udev/rules.d/90-dsd-engine-dac.rules
+        if [ -f /etc/samba/dsd-engine.conf ]; then
+            rm -f /etc/samba/dsd-engine.conf
+            # Drop the include line the setup appended to smb.conf.
+            if [ -f /etc/samba/smb.conf ]; then
+                sed -i '/# dsd-engine-setup share include/,+1d' /etc/samba/smb.conf 2>/dev/null || true
+            fi
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl disable dsd-engine.service roon-extension-dsd-engine.service >/dev/null 2>&1 || true
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0

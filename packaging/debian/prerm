@@ -1,0 +1,14 @@
+#!/bin/sh
+# prerm for dsd-engine: stop the services before files disappear.
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop roon-extension-dsd-engine.service >/dev/null 2>&1 || true
+            systemctl stop dsd-engine.service >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0

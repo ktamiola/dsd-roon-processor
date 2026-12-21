@@ -32,7 +32,8 @@ fi
 
 echo "=== rsync sources to $HOST:$REMOTE_DIR"
 rsync -a --delete \
-  --exclude target --exclude .venv --exclude .git --exclude node_modules \
+  --exclude target --exclude 'target-*' --exclude .venv --exclude .git --exclude node_modules \
+  --exclude dist --exclude 'packaging/.cache' \
   --exclude __pycache__ \
   "$SRC_DIR/" "$HOST:$REMOTE_DIR/"
 

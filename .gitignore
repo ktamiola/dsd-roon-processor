@@ -1,5 +1,6 @@
 /target
 **/target
+/target-*
 /.venv
 *.raw
 *.dsf
@@ -7,3 +8,5 @@
 .DS_Store
 node_modules
 __pycache__/
+/dist
+/packaging/.cache

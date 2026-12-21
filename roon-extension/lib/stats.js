@@ -114,16 +114,21 @@ class Stats {
     _readTemp() {
         if (this._tempPath === undefined) {
             this._tempPath = null;
+            // CPU sensor by vendor: k10temp (AMD), coretemp (Intel package),
+            // cpu_thermal (ARM boards, e.g. Raspberry Pi).
+            const PREFERRED = ["k10temp", "coretemp", "cpu_thermal"];
             try {
+                let best = null; // [rank, path]
                 for (const h of fs.readdirSync("/sys/class/hwmon")) {
                     const base = `/sys/class/hwmon/${h}`;
                     try {
-                        if (fs.readFileSync(`${base}/name`, "utf8").trim() === "k10temp") {
-                            this._tempPath = `${base}/temp1_input`;
-                            break;
-                        }
+                        const name = fs.readFileSync(`${base}/name`, "utf8").trim();
+                        const rank = PREFERRED.indexOf(name);
+                        if (rank < 0 || !fs.existsSync(`${base}/temp1_input`)) continue;
+                        if (!best || rank < best[0]) best = [rank, `${base}/temp1_input`];
                     } catch {}
                 }
+                if (best) this._tempPath = best[1];
             } catch {}
         }
         if (!this._tempPath) return null;

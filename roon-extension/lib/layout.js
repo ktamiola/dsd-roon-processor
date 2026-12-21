@@ -5,7 +5,7 @@
 // Roon re-requests the layout on every edit (dry-run save), so rows appear
 // and disappear with the selections.
 
-const { kHz, sourceLabel, isDsdSource, fmtDuration, fmtTime, sparkline } = require("./util");
+const { kHz, sourceLabel, isDsdSource, fmtDuration, fmtTime, sparkline, lanAddress, dacName, cpuModelShort } = require("./util");
 
 const FILTER_TITLES = {
     "apodizing-mp": "apodizing-mp — min phase, no pre-ringing (recommended)",
@@ -52,6 +52,15 @@ function yesNo(setting, title, subtitle, yes, no) {
     ]);
 }
 
+/** One CPU line: "AMD Ryzen 5 7600X3D · Zen 4 · AVX-512 kernels". Older
+ *  engines without the `cpu` status object just report the kernel kind. */
+function cpuLine(st) {
+    const kind = st?.kernels?.avx512 ? "AVX-512 kernels" : "portable code";
+    const c = st?.cpu;
+    if (!c) return kind;
+    return `${cpuModelShort(c.model)} · ${c.uarch} · ${kind}`;
+}
+
 /** The status/"now" headline. */
 function nowLine(st, stats) {
     if (!st) return "Engine unreachable";
@@ -66,7 +75,7 @@ function nowLine(st, stats) {
         const speed = st.processing_speed != null ? ` · ${st.processing_speed}x realtime` : "";
         return `Now playing: ${sourceLabel(st)} -> ${out}${speed}${stable}`;
     }
-    const dac = st.keep_dac_open ? "MA3 kept locked" : "MA3 released when idle";
+    const dac = st.keep_dac_open ? `${dacName(st)} kept locked` : `${dacName(st)} released when idle`;
     return `Idle · ${dac}${stable}`;
 }
 
@@ -120,9 +129,10 @@ function buildLayout(ctx) {
 
     // ------------------------------------------------------------- output
     const out = [];
+    const dac = dacName(st);
     out.push(
-        dd("Output mode", "What the engine sends to the MA3. Changes apply mid-track with a short fade.", "mode", [
-            { title: "PCM — upsample, the MA3 converts to DSD (recommended)", value: "pcm" },
+        dd("Output mode", `What the engine sends to ${dac}. Changes apply mid-track with a short fade.`, "mode", [
+            { title: `PCM — upsample, ${dac} does the final conversion (recommended)`, value: "pcm" },
             { title: "DSD128 over DoP — the engine's own modulator", value: "dsd128" },
             { title: "DSD64 over DoP", value: "dsd64" },
             { title: "Passthrough — bit-perfect, for testing", value: "passthrough" },
@@ -144,7 +154,7 @@ function buildLayout(ctx) {
             )
         );
         out.push(
-            dd("Dither word length", "The MA3 accepts 24-bit; shorter depths are for comparison only.", "pcm_dither", [
+            dd("Dither word length", "Most DACs accept 24-bit; shorter depths are for comparison only.", "pcm_dither", [
                 { title: "24-bit (default)", value: "24" },
                 { title: "20-bit", value: "20" },
                 { title: "16-bit", value: "16" },
@@ -168,7 +178,7 @@ function buildLayout(ctx) {
         );
     }
     out.push(
-        dd("Keep the MA3 locked when idle", "Feeding DSD silence avoids relock thumps between tracks.", "keep_dac_open", [
+        dd(`Keep ${dac} locked when idle`, "Feeding silence avoids relock thumps between tracks.", "keep_dac_open", [
             { title: "Yes — feed silence between tracks (recommended)", value: "true" },
             { title: "No — release the DAC after 30 s idle", value: "false" },
         ])
@@ -307,9 +317,17 @@ function buildLayout(ctx) {
             ])
         );
     }
+    if (ctx.zones && ctx.zones.length > 0) {
+        adv.push(
+            dd("Now-playing zone", "The Roon zone the dashboard and status line follow.", "np_zone", [
+                { title: "Automatic — zone name matches the DAC or Loopback", value: "" },
+                ...ctx.zones.map((z) => ({ title: z.name, value: z.id })),
+            ])
+        );
+    }
     adv.push(
         label(
-            `AVX-512 ${st?.kernels?.avx512 ? "yes" : "no"} · cores io ${st?.cores?.io ?? "?"}, workers ${(st?.cores?.workers || []).join("+")}, modulators ${(st?.cores?.sdm || []).join("+")}`
+            `${cpuLine(st)} · cores io ${st?.cores?.io ?? "?"}, workers ${(st?.cores?.workers || []).join("+")}, modulators ${(st?.cores?.sdm || []).join("+")}`
         )
     );
     layout.push(group("Advanced", adv, true));
@@ -332,8 +350,11 @@ function importGroup(ctx) {
     }
     const ready = importerState.ready;
     const waiting = importerState.waiting;
+    // The share lives on this machine: show its LAN address (tests pin it
+    // via ctx.smbHost).
+    const smbHost = ctx.smbHost || lanAddress() || "<server-ip>";
     if (waiting === 0) {
-        items.push(label("In Finder press Cmd+K and open  smb://<server-ip>/dsd-inbox  — then drop REW exports there:"));
+        items.push(label(`In Finder press Cmd+K and open  smb://${smbHost}/dsd-inbox  — then drop REW exports there:`));
         items.push(label("• impulse responses as WAV (one per channel and sample rate, or stereo)"));
         items.push(label("• the parametric EQ text export (shared, or one per channel)"));
         items.push(label("• or a Roon convolution ZIP (.cfg + WAVs). Folders and ZIPs become one profile."));
@@ -483,7 +504,7 @@ function performanceGroup(st, stats) {
             items.push(label(`Engine cores: ${parts.join(" · ")}${temp != null ? ` · CPU ${temp} °C` : ""}`));
         }
     }
-    items.push(label(`Kernels: ${st.kernels?.mode || "?"} (${st.kernels?.source === "env" ? "locked by unit file" : "runtime setting"}, AVX-512 ${st.kernels?.avx512 ? "on" : "off"})`));
+    items.push(label(`Kernels: ${st.kernels?.mode || "?"} (${st.kernels?.source === "env" ? "locked by unit file" : "runtime setting"}) · ${cpuLine(st)}`));
     return group(`Performance${running && st.processing_speed != null ? `: ${st.processing_speed}x` : ""}`, items);
 }
 

@@ -1,0 +1,103 @@
+#!/bin/sh
+# postinst for dsd-engine. Creates the system user, the config and state
+# directories (never overwriting user data), loads snd-aloop, and starts the
+# extension. The engine itself is first started by `dsd-engine-setup`, which
+# picks the DAC — never on a fresh install.
+set -e
+
+case "$1" in
+    configure) ;;
+    *) exit 0 ;;
+esac
+
+# ------------------------------------------------------------- system user
+if ! getent passwd dsdengine >/dev/null; then
+    adduser --system --group --home /var/lib/dsd-engine --no-create-home \
+        --shell /usr/sbin/nologin --quiet dsdengine
+fi
+# The audio group grants the ALSA devices; adduser is idempotent here.
+adduser --quiet dsdengine audio >/dev/null 2>&1 || true
+
+# -------------------------------------------------------------- directories
+install -d -o dsdengine -g audio -m 0755 /etc/dsd-engine /etc/dsd-engine/filters
+install -d -o dsdengine -g audio -m 0755 /var/lib/dsd-engine /var/lib/dsd-engine/extension
+install -d -o dsdengine -g audio -m 2775 /srv/dsd-engine /srv/dsd-engine/inbox /srv/dsd-engine/inbox/Imported
+
+# ------------------------------------------------- engine.toml (first time)
+# Generated from the template with this machine's thread layout; existing
+# configs (including one from deploy.sh) are never touched.
+if [ ! -f /etc/dsd-engine/engine.toml ]; then
+    threads="$(/opt/dsd-engine/bin/dsd-tool-launch cpu --threads 2>/dev/null)" || threads=""
+    if [ -z "$threads" ]; then
+        threads="[threads]
+io_core = 1
+worker_cores = [2, 3]
+sdm_cores = [4, 5]
+rt = true"
+    fi
+    awk -v threads="$threads" '
+        /@THREADS@/ { print threads; next }
+        { gsub(/@PLAYBACK@/, "hw:CARD=DAC,DEV=0 (run dsd-engine-setup)");
+          gsub(/@DAC_NAME@/, "");
+          gsub(/@PCM_RATE@/, "x8");
+          print }
+    ' /opt/dsd-engine/share/engine.toml.in > /etc/dsd-engine/engine.toml.tmp
+    mv /etc/dsd-engine/engine.toml.tmp /etc/dsd-engine/engine.toml
+    chown dsdengine:audio /etc/dsd-engine/engine.toml
+    echo "dsd-engine: wrote /etc/dsd-engine/engine.toml (run 'sudo dsd-engine-setup' to pick the DAC)"
+fi
+
+# -------------------------------------------------------------- snd-aloop
+if ! modprobe snd-aloop 2>/dev/null; then
+    echo "dsd-engine: WARNING: snd-aloop is not available for $(uname -r)." >&2
+    echo "dsd-engine:          install linux-modules-extra-$(uname -r) and run 'sudo dsd-engine-setup'." >&2
+elif [ -r /sys/module/snd_aloop/parameters/pcm_notify ]; then
+    notify="$(head -c 1 /sys/module/snd_aloop/parameters/pcm_notify 2>/dev/null || true)"
+    case "$notify" in
+        1|Y|y) : ;;
+        *)
+            echo "dsd-engine: WARNING: snd-aloop is already loaded without pcm_notify=1." >&2
+            echo "dsd-engine:          reboot (or 'sudo modprobe -r snd-aloop && sudo modprobe snd-aloop')" >&2
+            echo "dsd-engine:          so the engine can see the player open and close the loopback." >&2
+            ;;
+    esac
+fi
+
+# ------------------------------------------------------------------- udev
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload >/dev/null 2>&1 || true
+    udevadm trigger --subsystem-match=sound --action=change >/dev/null 2>&1 || true
+fi
+
+# ---------------------------------------------------------------- systemd
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+
+    # deploy.sh installs units under /etc/systemd/system, which override the
+    # packaged ones in /usr/lib/systemd/system.
+    for u in dsd-engine.service roon-extension-dsd-engine.service; do
+        if [ -f "/etc/systemd/system/$u" ]; then
+            echo "dsd-engine: NOTE: /etc/systemd/system/$u exists (deploy.sh?) and overrides the packaged unit." >&2
+        fi
+    done
+
+    systemctl enable roon-extension-dsd-engine.service >/dev/null 2>&1 || true
+    if [ -z "${2:-}" ]; then
+        # Fresh install: start the extension (it shows up in Roon and reports
+        # "engine unreachable" until setup runs). Never start the engine: it
+        # would take over a DAC nobody chose.
+        systemctl start roon-extension-dsd-engine.service >/dev/null 2>&1 || true
+        echo "dsd-engine: installed. Next: sudo dsd-engine-setup"
+    else
+        # Upgrade: restart what runs, engine first so the extension re-reads
+        # its exact build.
+        if systemctl is-active --quiet dsd-engine.service; then
+            systemctl restart dsd-engine.service >/dev/null 2>&1 || true
+        fi
+        if systemctl is-active --quiet roon-extension-dsd-engine.service; then
+            systemctl restart roon-extension-dsd-engine.service >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+exit 0

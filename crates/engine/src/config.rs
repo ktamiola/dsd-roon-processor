@@ -43,6 +43,9 @@ impl Default for Config {
 pub struct Devices {
     pub capture: String,
     pub playback: String,
+    /// Display name for the playback DAC in the extension and dashboard
+    /// ("Meitner MA3"). Empty = the ALSA card name of `playback`.
+    pub dac_name: String,
     /// Card holding the loopback cable controls.
     pub loopback_ctl: String,
     /// Ctl device index describing our cable. snd-aloop attaches the cable
@@ -57,6 +60,7 @@ impl Default for Devices {
         Self {
             capture: "hw:Loopback,1,0".into(),
             playback: "hw:CARD=Decoder,DEV=0".into(),
+            dac_name: String::new(),
             loopback_ctl: "hw:Loopback".into(),
             loopback_cable: 1,
         }
@@ -70,6 +74,9 @@ pub struct Output {
     pub level_db: f64,
     /// Headroom in PCM mode (intersample peaks through the upsampler).
     pub pcm_headroom_db: f64,
+    /// PCM output rate over the source family base: "x8" (352.8/384 kHz) or
+    /// "x4" (176.4/192 kHz, for DACs that stop at 192 kHz).
+    pub pcm_rate: String,
     pub keep_dac_open: bool,
 }
 
@@ -79,6 +86,7 @@ impl Default for Output {
             mode: "pcm".into(),
             level_db: -6.0,
             pcm_headroom_db: -3.0,
+            pcm_rate: "x8".into(),
             keep_dac_open: true,
         }
     }
@@ -346,7 +354,8 @@ impl RuntimeSettings {
             pcm_headroom_db: cfg.output.pcm_headroom_db,
             pcm_dither_bits: cfg.pcm.dither_bits,
             pcm_noise_shaping: true,
-            pcm_rate: PcmRate::X8,
+            pcm_rate: PcmRate::from_id(&cfg.output.pcm_rate)
+                .ok_or_else(|| anyhow::anyhow!("bad output.pcm_rate {} (x8 or x4)", cfg.output.pcm_rate))?,
             kernels: default_kernels(),
             keep_dac_open: cfg.output.keep_dac_open,
         })

@@ -31,6 +31,9 @@ pub struct Shared {
     pub metrics: Arc<Metrics>,
     /// Mirror of settings.keep_dac_open for the output thread.
     pub keep_open: Arc<AtomicBool>,
+    /// Display name of the playback DAC: `devices.dac_name`, else the ALSA
+    /// card name, else the device string (resolved once at startup).
+    pub dac_name: String,
 }
 
 fn dac_rate_for(settings: &RuntimeSettings, fs_in: u32) -> (u32, bool) {
@@ -144,6 +147,14 @@ pub fn run() -> anyhow::Result<()> {
                 println!("dsd-engine {}", version());
                 return Ok(());
             }
+            "--probe-dac" => {
+                // What the DAC accepts (JSON): used by dsd-engine-setup.
+                let dev = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--probe-dac needs an ALSA device, e.g. hw:CARD=Decoder,DEV=0"))?;
+                println!("{}", serde_json::to_string_pretty(&crate::session::probe_dac_json(&dev))?);
+                return Ok(());
+            }
             other => anyhow::bail!("unknown argument {other}"),
         }
     }
@@ -166,6 +177,11 @@ pub fn run() -> anyhow::Result<()> {
         settings.modulator,
         settings.rc_profile
     );
+    tracing::info!(
+        "cpu: {} ({})",
+        dsp_core::simd::cpu::profile().summary(),
+        dsp_core::simd::description()
+    );
 
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
@@ -181,12 +197,20 @@ pub fn run() -> anyhow::Result<()> {
     metrics.started_at.store(now_epoch(), Ordering::Relaxed);
     metrics.counters_since.store(now_epoch(), Ordering::Relaxed);
     let keep_open = Arc::new(AtomicBool::new(settings.keep_dac_open));
+    let dac_name = if !cfg.devices.dac_name.is_empty() {
+        cfg.devices.dac_name.clone()
+    } else {
+        crate::session::card_display_name(&cfg.devices.playback)
+            .unwrap_or_else(|| cfg.devices.playback.clone())
+    };
+    tracing::info!("DAC: {} ({})", dac_name, cfg.devices.playback);
     let shared = Arc::new(Shared {
         cfg: cfg.clone(),
         settings: Mutex::new(settings.clone()),
         gen: AtomicU64::new(0),
         metrics: metrics.clone(),
         keep_open: keep_open.clone(),
+        dac_name,
     });
 
     control::spawn(shared.clone())?;

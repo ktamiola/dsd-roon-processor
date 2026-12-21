@@ -98,18 +98,38 @@ impl HalfbandStage {
                 m += octets;
             }
         }
-        for m in m..self.len {
-            // y_even = dense dot over x[m - t0 + 1 ..= m]
-            let seg = &self.hist[m + 1 - t0..=m];
-            let mut acc = 0.0f64;
-            for (a, b) in seg.iter().zip(self.e0_rev.iter()) {
-                acc = a.mul_add(*b, acc);
-            }
-            out.push(acc);
-            // y_odd = x[m - center_delay]
-            out.push(self.hist[m - self.center_delay]);
-        }
+        hb_scalar(&self.e0_rev, &self.hist[..self.len], m, self.len, self.center_delay, out);
         self.consumed += input.len();
+    }
+}
+
+crate::simd::cpu_dispatch! {
+    /// Portable halfband outputs for inputs `from..to`, compiled per CPU tier
+    /// (FMA on x86 v3/v4, NEON baseline on ARM). The AVX-512 octet kernel
+    /// handles whole octets first; an AVX2 / NEON kernel would slot in here
+    /// as an `x86_v3 =>` / `neon =>` arm.
+    fn hb_scalar(
+        e0_rev: &[f64],
+        hist: &[f64],
+        from: usize,
+        to: usize,
+        center_delay: usize,
+        out: &mut Vec<f64>,
+    ) {
+        _ => {
+            let t0 = e0_rev.len();
+            for m in from..to {
+                // y_even = dense dot over x[m - t0 + 1 ..= m]
+                let seg = &hist[m + 1 - t0..=m];
+                let mut acc = 0.0f64;
+                for (a, b) in seg.iter().zip(e0_rev.iter()) {
+                    acc = a.mul_add(*b, acc);
+                }
+                out.push(acc);
+                // y_odd = x[m - center_delay]
+                out.push(hist[m - center_delay]);
+            }
+        }
     }
 }
 

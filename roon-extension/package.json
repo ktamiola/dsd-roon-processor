@@ -1,8 +1,8 @@
 {
   "name": "roon-extension-dsd-engine",
-  "version": "1.3.0",
+  "version": "1.4.0-beta.1",
   "private": true,
-  "description": "Roon settings, room-correction import, performance/stability reporting and now-playing dashboard for the DSD Roon processor engine (Meitner MA3)",
+  "description": "Roon settings, room-correction import, performance/stability reporting and now-playing dashboard for the DSD engine (any USB DAC)",
   "main": "app.js",
   "engines": {
     "node": ">=22"

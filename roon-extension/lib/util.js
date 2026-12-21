@@ -108,4 +108,39 @@ function median(arr) {
     return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
-module.exports = { kHz, sourceLabel, isDsdSource, fmtDuration, fmtTime, sanitizeName, sparkline, atomicWrite, shortKey, median };
+/** The server's LAN IPv4: the first private-range address, else the first
+ *  external one (for the smb:// instructions shown to the user). */
+function lanAddress() {
+    const os = require("os");
+    let first = null;
+    for (const addrs of Object.values(os.networkInterfaces() || {})) {
+        for (const a of addrs || []) {
+            if (a.family !== "IPv4" || a.internal) continue;
+            if (!first) first = a.address;
+            if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a.address)) return a.address;
+        }
+    }
+    return first;
+}
+
+/** Display name of the playback DAC from the engine status; older engines
+ *  (no `dac` object) fall back to a generic name. */
+function dacName(st) {
+    return st?.dac?.name || "the DAC";
+}
+
+/** CPU brand string -> one-line display ("AMD Ryzen 5 7600X3D"). */
+function cpuModelShort(model) {
+    return String(model || "")
+        .replace(/\(R\)|\(TM\)/gi, "")
+        .replace(/\s*\d+-Core Processor$/i, "")
+        .replace(/\s+with Radeon Graphics$/i, "")
+        .replace(/\s*CPU\s*@\s*[\d.]+\s*GHz$/i, "")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+module.exports = {
+    kHz, sourceLabel, isDsdSource, fmtDuration, fmtTime, sanitizeName, sparkline,
+    atomicWrite, shortKey, median, lanAddress, dacName, cpuModelShort,
+};

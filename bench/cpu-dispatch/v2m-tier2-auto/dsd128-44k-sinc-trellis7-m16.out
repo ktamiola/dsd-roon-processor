@@ -1,0 +1,75 @@
+{
+  "audio_seconds": 4.0,
+  "back_rt": {
+    "max": 0.2560724525907167,
+    "median": 0.25459414793056173
+  },
+  "back_s": {
+    "median": 15.711280218,
+    "min": 15.620579096,
+    "runs": [
+      15.711280218,
+      15.776936192,
+      15.620579096
+    ]
+  },
+  "chain_rt_one_core": 0.2191961022252749,
+  "checksum_fnv1a64": "4ea055951264beb2",
+  "config": {
+    "filter": "sinc-long-lp",
+    "kernels_requested": "auto",
+    "mode": "dsd128",
+    "modulator": "trellis7-m16",
+    "rate_in": 44100,
+    "rc": null,
+    "repeat": 3,
+    "seconds": 4.0,
+    "signal": "sine"
+  },
+  "front_rt": {
+    "max": 1.5769081643148433,
+    "median": 1.5765289796043565
+  },
+  "front_s": {
+    "median": 2.537219456,
+    "min": 2.536609354,
+    "runs": [
+      2.537219456,
+      2.536609354,
+      2.537865106
+    ]
+  },
+  "kernels": "mode=auto tier=v2 avx512=false simd=false gated=true",
+  "mid_samples": 1411200,
+  "out_units": 2822400,
+  "processing_speed": 0.25459414793056173,
+  "sdm_limited": 0,
+  "sdm_overloads": 0,
+  "sdm_resets": 0,
+  "sdm_rt": {
+    "max": 0.27872990286672616,
+    "median": 0.2754619601264807
+  },
+  "sdm_s": {
+    "median": 14.521061268,
+    "min": 14.35081044,
+    "runs": [
+      14.521061268,
+      14.536481517,
+      14.35081044
+    ]
+  },
+  "stage2_rt": {
+    "max": 4.294849828573271,
+    "median": 4.027403200473014
+  },
+  "stage2_s": {
+    "median": 0.993195814,
+    "min": 0.931348047,
+    "runs": [
+      0.931348047,
+      0.993667173,
+      0.993195814
+    ]
+  }
+}

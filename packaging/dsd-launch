@@ -1,0 +1,30 @@
+#!/bin/sh
+# Variant launcher for dsd-engine / dsd-tool.
+#
+# The amd64 package carries two builds: the portable x86-64-v2 one (runtime
+# CPU dispatch; within a few percent of native nearly everywhere) and a
+# znver4-native one, which the benchmark gate showed is worth up to ~7% on
+# the modulator back chain of AMD Zen 4/5 machines (bench/REPORT.md). This
+# picks the znver4 build on AMD CPUs of family 25+ (Zen 4 = the AVX-512
+# family-25 parts, Zen 5 = family 26) and the portable build everywhere
+# else. DSD_ZNVER4=0 forces the portable build.
+#
+# Installed as dsd-engine-launch and dsd-tool-launch: the binary name is the
+# launcher's own name minus "-launch".
+set -u
+base="$(dirname "$(readlink -f "$0")")"
+name="$(basename "$0")"
+name="${name%-launch}"
+
+pick="$base/$name"
+if [ "${DSD_ZNVER4:-1}" != "0" ] && [ -x "$base/znver4/$name" ] && [ -r /proc/cpuinfo ]; then
+    if grep -q -m1 '^vendor_id[[:space:]]*:.*AuthenticAMD' /proc/cpuinfo \
+        && grep -q -m1 '^flags[[:space:]]*:.* avx512vbmi' /proc/cpuinfo; then
+        fam="$(awk -F: '/^cpu family/{gsub(/ /,"",$2); print $2; exit}' /proc/cpuinfo)"
+        case "$fam" in
+            ''|*[!0-9]*) : ;;
+            *) [ "$fam" -ge 25 ] && pick="$base/znver4/$name" ;;
+        esac
+    fi
+fi
+exec "$pick" "$@"

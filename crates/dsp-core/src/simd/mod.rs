@@ -1,4 +1,6 @@
-//! Runtime kernel selection for the hand-optimized DSP kernels.
+//! Runtime kernel selection for the hand-optimized DSP kernels, and the
+//! `cpu_dispatch!` macro that compiles the portable fallbacks once per CPU
+//! tier (AMD / Intel x86 tiers, ARM).
 //!
 //! Every optimized kernel has the original scalar code as its reference; the
 //! choice is made once per constructed DSP object, never per sample.
@@ -9,8 +11,16 @@
 //!   same order); the output stream is identical to `scalar`.
 //! - `auto` (default): the fastest kernels that passed validation, including
 //!   the SNR-gated ones (error-feedback look-ahead, trellis v2 selection).
+//!
+//! Orthogonally, `cpu.rs` detects the CPU (vendor, microarchitecture, tier;
+//! env `DSD_CPU_TIER` caps the tier). The hand kernels require tier v4
+//! (the AVX-512 subset below); on v3 (AVX2+FMA: Intel desktop parts,
+//! AMD Zen 1-3) and on ARM the per-tier compiled bodies keep `f64::mul_add`
+//! a single FMA instruction instead of a libm call.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+
+pub mod cpu;
 
 #[cfg(target_arch = "x86_64")]
 pub mod dsd512;
@@ -22,6 +32,104 @@ pub mod hb512;
 pub mod sdm_asm;
 #[cfg(target_arch = "x86_64")]
 pub mod trellis512;
+
+/// One tier arm of `cpu_dispatch!` (internal; see that macro).
+macro_rules! cpu_dispatch_arm {
+    (x86_v4, $cond:expr, $arm:expr) => {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if $crate::simd::cpu::tier() >= $crate::simd::cpu::Tier::X86V4 && $cond {
+                return $arm;
+            }
+        }
+    };
+    (x86_v3, $cond:expr, $arm:expr) => {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if $crate::simd::cpu::tier() >= $crate::simd::cpu::Tier::X86V3 && $cond {
+                return $arm;
+            }
+        }
+    };
+    (neon, $cond:expr, $arm:expr) => {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if $cond {
+                return $arm;
+            }
+        }
+    };
+}
+pub(crate) use cpu_dispatch_arm;
+
+/// Compile a function body once per CPU tier and pick the best at runtime.
+///
+/// ```ignore
+/// cpu_dispatch! {
+///     /// One block through the error-feedback modulator.
+///     fn ef_block(m: &mut ErrorFeedbackSdm, x: &[f64], out: &mut Vec<u8>) {
+///         x86_v4 if m.use_asm => unsafe { kernel(m, x, out) }, // hand kernel
+///         // x86_v3 => ..., neon => ...  (slots for later hand kernels)
+///         _ => { /* portable body, compiled per tier */ }
+///     }
+/// }
+/// ```
+///
+/// Tier arms (`x86_v4`, `x86_v3`, `neon`) run first, in order, each gated on
+/// the effective tier (`cpu::tier()`, capped by `DSD_CPU_TIER`) plus an
+/// optional guard. The `_` body is then compiled per tier: on x86_64 as
+/// `#[target_feature]` clones (v4 = the kernels' AVX-512 subset, v3 =
+/// AVX2+FMA, base = the build baseline), so `f64::mul_add` lowers to one FMA
+/// instruction; on aarch64 as a single clone, NEON and FMA being baseline.
+/// `mul_add` is a fused multiply-add in every clone (and in libm), so every
+/// tier produces byte-identical output — proven in tests/cpu_dispatch.rs.
+macro_rules! cpu_dispatch {
+    (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident $(< $(const $gp:ident : $gt:ty),+ >)? ( $($arg:ident : $argty:ty),* $(,)? ) $(-> $ret:ty)? {
+            $( $tier:ident $(if $guard:expr)? => $arm:expr, )*
+            _ => $body:block $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[allow(clippy::too_many_arguments)]
+        $vis fn $name $(< $(const $gp : $gt),+ >)? ( $($arg : $argty),* ) $(-> $ret)? {
+            $(
+                $crate::simd::cpu_dispatch_arm!($tier, ($($guard &&)? true), $arm);
+            )*
+
+            #[allow(clippy::too_many_arguments)]
+            #[inline]
+            fn __dsd_base $(< $(const $gp : $gt),+ >)? ( $($arg : $argty),* ) $(-> $ret)?
+                $body
+
+            #[cfg(target_arch = "x86_64")]
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn __dsd_v3 $(< $(const $gp : $gt),+ >)? ( $($arg : $argty),* ) $(-> $ret)?
+                $body
+
+            #[cfg(target_arch = "x86_64")]
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512bw,fma")]
+            unsafe fn __dsd_v4 $(< $(const $gp : $gt),+ >)? ( $($arg : $argty),* ) $(-> $ret)?
+                $body
+
+            match () {
+                #[cfg(target_arch = "x86_64")]
+                () if $crate::simd::cpu::tier() == $crate::simd::cpu::Tier::X86V4 => unsafe {
+                    __dsd_v4 $(::< $($gp),+ >)? ( $($arg),* )
+                },
+                #[cfg(target_arch = "x86_64")]
+                () if $crate::simd::cpu::tier() == $crate::simd::cpu::Tier::X86V3 => unsafe {
+                    __dsd_v3 $(::< $($gp),+ >)? ( $($arg),* )
+                },
+                () => __dsd_base $(::< $($gp),+ >)? ( $($arg),* ),
+            }
+        }
+    };
+}
+pub(crate) use cpu_dispatch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelMode {
@@ -82,38 +190,17 @@ pub fn mode() -> KernelMode {
     }
 }
 
-/// True when the CPU has the AVX-512 subset the kernels use (F/DQ/VL/BW).
+/// True when the effective dispatch tier covers the AVX-512 subset the hand
+/// kernels use (F/DQ/VL/BW + FMA). Reflects `DSD_CPU_TIER` caps, so forcing a
+/// lower tier also disables the kernels.
 pub fn have_avx512() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::sync::OnceLock;
-        static HAVE: OnceLock<bool> = OnceLock::new();
-        *HAVE.get_or_init(|| {
-            std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512dq")
-                && std::arch::is_x86_feature_detected!("avx512vl")
-                && std::arch::is_x86_feature_detected!("avx512bw")
-                && std::arch::is_x86_feature_detected!("fma")
-        })
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    cpu::tier() >= cpu::Tier::X86V4
 }
 
-/// AVX-512 VBMI (byte permutes across the whole vector; Ice Lake, Zen 4).
+/// AVX-512 VBMI (byte permutes across the whole vector; Ice Lake, Zen 4) on
+/// top of the v4 tier.
 pub fn have_avx512_vbmi() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::sync::OnceLock;
-        static HAVE: OnceLock<bool> = OnceLock::new();
-        *HAVE.get_or_init(|| have_avx512() && std::arch::is_x86_feature_detected!("avx512vbmi"))
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    have_avx512() && cpu::profile().avx512_vbmi
 }
 
 /// SIMD kernels allowed at all (mode is exact/auto and the CPU qualifies).
@@ -129,8 +216,9 @@ pub fn gated_enabled() -> bool {
 /// One-line description for logs and bench reports.
 pub fn description() -> String {
     format!(
-        "mode={} avx512={} simd={} gated={}",
+        "mode={} tier={} avx512={} simd={} gated={}",
         mode().id(),
+        cpu::tier().id(),
         have_avx512(),
         simd_enabled(),
         gated_enabled()

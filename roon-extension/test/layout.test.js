@@ -275,3 +275,59 @@ test("util: sanitizeName, sparkline, fmtDuration", () => {
     assert.equal(fmtDuration(90061), "1 d 1 h");
     assert.equal(fmtDuration(125), "2 m 05 s");
 });
+
+test("util: cpuModelShort trims brand noise", () => {
+    const { cpuModelShort } = require("../lib/util");
+    assert.equal(cpuModelShort("AMD Ryzen 5 7600X3D 6-Core Processor"), "AMD Ryzen 5 7600X3D");
+    assert.equal(cpuModelShort("Intel(R) Core(TM) i7-12700K CPU @ 3.60GHz"), "Intel Core i7-12700K");
+    assert.equal(cpuModelShort("AMD Ryzen 7 5700G with Radeon Graphics"), "AMD Ryzen 7 5700G");
+    assert.equal(cpuModelShort(""), "");
+});
+
+test("layout: DAC name from the engine status, generic fallback", () => {
+    const named = buildLayout(ctx({ mode: "pcm" }, { dac: { name: "Meitner MA3", device: "hw:CARD=Decoder,DEV=0" } }));
+    const titles = flatten(named.layout).map((i) => i.title || "");
+    assert.ok(titles.some((t) => t === "Keep Meitner MA3 locked when idle"), titles.join("\n"));
+    const modeRow = flatten(named.layout).find((i) => i.setting === "mode");
+    assert.ok(/Meitner MA3/.test(modeRow.subtitle));
+    assert.ok(modeRow.values[0].title.includes("Meitner MA3"));
+    // Idle headline names the DAC too.
+    const idle = buildLayout(ctx({ mode: "pcm" }, { state: "idle", dac: { name: "Meitner MA3" } }));
+    assert.ok(labelsOf(idle).some((t) => /Meitner MA3 kept locked/.test(t)));
+    // Older engine without the dac object: generic wording, no MA3 anywhere.
+    const generic = buildLayout(ctx({ mode: "pcm" }));
+    const all = JSON.stringify(generic.layout);
+    assert.ok(!/MA-?3|Meitner/i.test(all), "no hardcoded DAC names");
+    assert.ok(flatten(generic.layout).some((i) => i.title === "Keep the DAC locked when idle"));
+});
+
+test("layout: SMB line uses the server address", () => {
+    const l = buildLayout({ ...ctx({ mode: "pcm" }), smbHost: "10.1.2.3" });
+    assert.ok(labelsOf(l).some((t) => t.includes("smb://10.1.2.3/dsd-inbox")), labelsOf(l).join("\n"));
+});
+
+test("layout: one CPU line replaces the AVX-512 flags", () => {
+    const cpu = { vendor: "AMD", uarch: "Zen 4", model: "AMD Ryzen 5 7600X3D 6-Core Processor", tier: "v4" };
+    const l = buildLayout(ctx({ mode: "pcm" }, { cpu }));
+    const labels = labelsOf(l);
+    assert.ok(labels.some((t) => t.includes("AMD Ryzen 5 7600X3D · Zen 4 · AVX-512 kernels")), labels.join("\n"));
+    assert.ok(!labels.some((t) => /AVX-512 (yes|no|on|off)/.test(t)), "old flag line gone");
+    // Portable tier reads as portable code.
+    const v3 = buildLayout(ctx({ mode: "pcm" }, {
+        cpu: { vendor: "Intel", uarch: "Intel hybrid (P+E)", model: "12th Gen Intel(R) Core(TM) i7-12700K", tier: "v3" },
+        kernels: { mode: "auto", source: "settings", avx512: false },
+    }));
+    assert.ok(labelsOf(v3).some((t) => t.includes("Intel hybrid (P+E) · portable code")));
+});
+
+test("layout: now-playing zone picker appears with known zones", () => {
+    const zones = [{ id: "z1", name: "Meitner" }, { id: "z2", name: "Kitchen" }];
+    const l = buildLayout({ ...ctx({ mode: "pcm", np_zone: "" }), zones });
+    const row = flatten(l.layout).find((i) => i.setting === "np_zone");
+    assert.ok(row, "np_zone dropdown present");
+    assert.equal(row.values.length, 3); // automatic + 2 zones
+    assert.equal(row.values[0].value, "");
+    // No zones known (engine-only context, tests): no picker.
+    const none = buildLayout(ctx({ mode: "pcm" }));
+    assert.ok(!settingsOf(none).includes("np_zone"));
+});

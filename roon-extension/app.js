@@ -34,8 +34,8 @@ const INBOX_DIR = process.env.DSD_INBOX || "/srv/dsd-engine/inbox";
 const FILTERS_DIR = process.env.DSD_FILTERS || "/etc/dsd-engine/filters";
 const DSD_TOOL = process.env.DSD_TOOL || "/opt/dsd-engine/bin/dsd-tool";
 const STATE_DIR = process.env.EXT_STATE_DIR || "/var/lib/dsd-engine/extension";
-// Zones feeding the engine (the MA3's screen cannot show titles over USB,
-// so the dashboard is the place to look).
+// Automatic now-playing zone matching (used until a zone is pinned in the
+// settings): the loopback zone or a zone named after this install's DAC.
 const ZONE_MATCH = /meitner|loopback|ma-?3/i;
 
 const log = (message) => console.log(message);
@@ -64,12 +64,35 @@ async function refreshOptions() {
 
 let nowPlaying = null; // { zone, state, title, artist, album, length, seek, image_key }
 let pairedCore = null;
+// Every zone the Core reports (for the "Now-playing zone" picker).
+const zones = new Map(); // zone_id -> display_name
+// Pinned zone (np_zone setting, persisted in config.json); null = automatic
+// matching by name (ZONE_MATCH).
+let npZoneId = null;
+
+function recordZone(z) {
+    if (z?.zone_id && z.display_name) zones.set(z.zone_id, z.display_name);
+}
+
+function zoneMatches(z) {
+    if (npZoneId) return z.zone_id === npZoneId;
+    const names = [z.display_name || "", ...(z.outputs || []).map((o) => o.display_name || "")];
+    if (names.some((n) => ZONE_MATCH.test(n))) return true;
+    // Also match the configured DAC's name (zone and DAC names usually share
+    // a word on any-DAC installs).
+    const dac = (engine.status?.dac?.name || "").toLowerCase();
+    if (dac.length >= 3) {
+        for (const n of names) {
+            const ln = n.toLowerCase();
+            if (ln.length >= 3 && (ln.includes(dac) || dac.includes(ln))) return true;
+        }
+    }
+    return false;
+}
 
 function updateZone(z) {
-    const matches =
-        ZONE_MATCH.test(z.display_name || "") ||
-        (z.outputs || []).some((o) => ZONE_MATCH.test(o.display_name || ""));
-    if (!matches) return;
+    recordZone(z);
+    if (!zoneMatches(z)) return;
     // Several zone objects can match (grouped zones, secondary loopback
     // entries): never let an inactive one clobber an actively playing one.
     if (nowPlaying && nowPlaying.zone_id !== z.zone_id) {
@@ -106,6 +129,7 @@ const roon = new RoonApi({
         pairedCore = core;
         core.services.RoonApiTransport.subscribe_zones((response, msg) => {
             if (response === "Subscribed") {
+                zones.clear();
                 (msg.zones || []).forEach(updateZone);
             } else if (response === "Changed") {
                 (msg.zones_added || []).forEach(updateZone);
@@ -116,6 +140,7 @@ const roon = new RoonApi({
                     }
                 }
                 for (const zid of msg.zones_removed || []) {
+                    zones.delete(zid);
                     if (nowPlaying && zid === nowPlaying.zone_id) {
                         nowPlaying = null;
                     }
@@ -129,6 +154,7 @@ const roon = new RoonApi({
         nowPlaying = null;
     },
 });
+npZoneId = roon.load_config("np_zone") || null;
 
 const statusService = new RoonApiStatus(roon);
 
@@ -173,6 +199,7 @@ function engineValues(st) {
 /** Fresh full values dict (persisted + one-shot defaults + import defaults). */
 function currentValues() {
     const vals = { ...ONE_SHOT_DEFAULTS, ...engineValues(engine.status) };
+    vals.np_zone = npZoneId || "";
     const imp = importer.getState();
     const first = imp.ready[0];
     if (first) {
@@ -203,6 +230,9 @@ function ctxFor(values, saveError) {
         engineError: engine.status ? null : engine.lastError || "engine unreachable",
         saveError,
         version,
+        zones: [...zones.entries()]
+            .map(([id, name]) => ({ id, name }))
+            .sort((a, b) => a.name.localeCompare(b.name)),
     };
 }
 
@@ -213,6 +243,14 @@ async function applySave(values) {
     const results = [];
     const st = engine.status;
     let needsReload = false;
+
+    // 0. Now-playing zone (extension-local, persisted in config.json).
+    if (values.np_zone !== undefined && String(values.np_zone || "") !== String(npZoneId || "")) {
+        npZoneId = values.np_zone || null;
+        roon.save_config("np_zone", npZoneId);
+        nowPlaying = null; // re-resolved by the next zone push
+        results.push(npZoneId ? `now-playing zone pinned to "${zones.get(npZoneId) || npZoneId}"` : "now-playing zone set to automatic");
+    }
 
     // 1. Manage profiles (rename/delete with confirmation).
     if (
@@ -349,7 +387,8 @@ const settingsService = new SettingsService(roon, {
                 const persisted = engineValues(engine.status);
                 dirty = ENGINE_VALUE_KEYS.some(
                     (k) => persisted[k] != null && String(values[k]) !== String(persisted[k])
-                ) || values.imp_action !== "no" || values.mg_action !== "none" || values.reset_counters !== "no";
+                ) || values.imp_action !== "no" || values.mg_action !== "none" || values.reset_counters !== "no"
+                    || String(values.np_zone ?? "") !== String(npZoneId ?? "");
                 const src = importer.getState().ready.find((s) => s.id === values.imp_source) || importer.getState().ready[0];
                 if (src) importer.maybeStage(src.id, channelChoices(values));
                 req.send_complete("Success", { settings: buildLayout(ctxFor(values)) });

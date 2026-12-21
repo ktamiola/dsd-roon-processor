@@ -1,0 +1,52 @@
+# dsd-engine configuration.
+#
+# Written once at package install; never overwritten on upgrades. Runtime
+# settings changed from the Roon extension are persisted separately in
+# /var/lib/dsd-engine/state.json. `sudo dsd-engine-setup` fills in the
+# playback device; the [threads] table was generated from this machine's
+# CPU topology (`dsd-tool cpu --threads` regenerates it).
+
+[devices]
+capture      = "hw:Loopback,1,0"   # Roon plays into hw:Loopback,0,0
+playback     = "@PLAYBACK@"        # the USB DAC (dsd-engine-setup sets this)
+dac_name     = "@DAC_NAME@"        # display name; empty = the ALSA card name
+loopback_ctl = "hw:Loopback"
+loopback_cable = 1   # ctl device index of our cable (capture side's view)
+
+[output]
+mode = "pcm"             # pcm (the DAC's own filters finish the job) | dsd64 | dsd128 | passthrough
+level_db = -6.0          # DSD modes: modulation level (PCM full scale -> 10^(level/20))
+pcm_headroom_db = -3.0   # PCM mode: headroom for intersample peaks through the upsampler
+pcm_rate = "@PCM_RATE@"  # x8 = 352.8/384 kHz, x4 = 176.4/192 kHz (192k-limited DACs)
+keep_dac_open = true     # keep the DAC fed (silence) when idle
+
+[upsampling]
+filter = "apodizing-mp"  # apodizing-mp | apodizing-lp | sinc-long-lp | minphase | short
+
+[modulator]
+name = "crfb7"           # crfb5 | crfb7 | crfb9 | trellis7-m4 | trellis7-m16
+dir = "/opt/dsd-engine/share/modulators"
+
+[room_correction]
+profile = "off"          # off | <subdirectory of dir>
+dir = "/etc/dsd-engine/filters"
+
+[pcm]
+dither_bits = 24
+
+[clock]
+# Loopback clock trim, in single 10 ppm steps (Roon follows this clock).
+time_constant_s = 300.0  # settling time of the trim
+max_ppm = 300.0          # trim range (typical DAC vs system clock is tens of ppm)
+update_ms = 2000         # queued audio averaged over this per update
+
+[alsa]
+out_period_frames = 2048
+out_periods = 4
+in_period_ms = 10
+
+[control]
+socket = "/run/dsd-engine/control.sock"
+
+# Thread placement (one line per key so dsd-engine-setup can edit in place).
+@THREADS@

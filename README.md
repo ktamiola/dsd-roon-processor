@@ -1,6 +1,6 @@
 # DSD Roon Processor written in Rust
 
-A multi-core upsampling and room-correction engine written in Rustthat replaces Roon's
+A multi-core upsampling and room-correction engine written in Rust that replaces Roon's
 built-in DSP on the Roon server itself — built at home, for the system below,
 and packaged so it runs with **any USB DAC**.
 

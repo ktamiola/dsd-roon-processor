@@ -221,6 +221,30 @@ test("importer: rename and delete profiles", async () => {
     assert.ok(trash[0].startsWith("second-"));
 });
 
+test("importer: profileReport only takes plain profile names", () => {
+    const { imp, filtersDir } = mkImporter();
+    fs.mkdirSync(path.join(filtersDir, "ok"));
+    // Paths, traversal and dot-directories must never reach the validator.
+    assert.equal(imp.profileReport("/etc"), null);
+    assert.equal(imp.profileReport("ok/../.."), null);
+    assert.equal(imp.profileReport("../inbox"), null);
+    assert.equal(imp.profileReport(".trash"), null);
+    assert.equal(imp.profileReport("off"), null);
+});
+
+test("importer: a lying ZIP entry surfaces as an error, not an allocation", () => {
+    const { imp, inboxDir } = mkImporter();
+    // An honest-size zip whose single entry lies about its inflated size.
+    const zip = buildZip([{ name: "bomb.wav", data: Buffer.alloc(4 * 1024 * 1024), deflate: true }]);
+    const cdOff = zip.readUInt32LE(zip.length - 22 + 16);
+    zip.writeUInt32LE(64, cdOff + 24);
+    fs.writeFileSync(path.join(inboxDir, "bomb.zip"), zip);
+    settle(imp);
+    const src = [...imp.sources.values()][0];
+    assert.equal(src.status, "error");
+    assert.ok(src.errors.some((e) => /inflate/.test(e)), JSON.stringify(src.errors));
+});
+
 test("importer: replacing an existing profile trashes the old one", async () => {
     const { imp, inboxDir, filtersDir } = mkImporter();
     fs.mkdirSync(path.join(filtersDir, "room"));

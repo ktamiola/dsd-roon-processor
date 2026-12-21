@@ -237,6 +237,9 @@ class Importer extends EventEmitter {
             // Load items: {rel, buf(), ext, size}
             const items = [];
             if (group.kind === "zip") {
+                // Size check before the read, so an oversized drop is never
+                // pulled into memory at all.
+                if (fs.statSync(group.root).size > MAX_FILE_BYTES) throw new Error("ZIP too large");
                 const zipBuf = fs.readFileSync(group.root);
                 if (zipBuf.length > MAX_FILE_BYTES) throw new Error("ZIP too large");
                 for (const e of listZip(zipBuf)) {
@@ -602,7 +605,9 @@ class Importer extends EventEmitter {
         if (slot.scale !== 1) {
             out = Float64Array.from(out, (v) => v * slot.scale);
         }
-        const delaySamples = Math.round(((slot.delayMs || 0) / 1000) * rate);
+        // cfg parsing caps delays at 1 s; the clamp here keeps the
+        // allocation bounded even if a caller bypasses that path.
+        const delaySamples = Math.min(rate, Math.round(((slot.delayMs || 0) / 1000) * rate));
         if (delaySamples > 0) {
             const shifted = new Float64Array(out.length + delaySamples);
             shifted.set(out, delaySamples);
@@ -700,7 +705,9 @@ class Importer extends EventEmitter {
 
     /** Validation report for an existing profile (cached; async fill). */
     profileReport(name) {
-        if (!name || name === "off" || name.startsWith(".")) return null;
+        // Only a plain directory name inside the filters dir is a profile;
+        // separators or ".." would point the validator anywhere else.
+        if (!name || name === "off" || name.startsWith(".") || path.basename(name) !== name) return null;
         const dir = path.join(this.filtersDir, name);
         let mtime = 0;
         try {

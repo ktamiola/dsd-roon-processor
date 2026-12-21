@@ -49,6 +49,11 @@ function parseWav(buf) {
     if (fmt.channels < 1 || fmt.channels > 2) {
         throw new Error(`need mono or stereo, got ${fmt.channels} channels`);
     }
+    // The header's sample rate sizes later buffers and duration checks, so
+    // an untrusted value outside the engine's range is rejected here.
+    if (!(fmt.rate >= 8000 && fmt.rate <= 768000)) {
+        throw new Error(`unsupported WAV sample rate ${fmt.rate}`);
+    }
     const bytesPer = fmt.bits / 8;
     const frames = Math.floor(data.bytes / (bytesPer * fmt.channels));
     return {

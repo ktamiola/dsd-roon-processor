@@ -45,16 +45,18 @@ function fmtTime(epochS) {
     return `${mon} ${d.getDate()} ${hm}`;
 }
 
-/** Profile/file name -> safe directory name. */
+/** Profile/file name -> safe directory name: never empty, never hidden
+ *  (leading dot) and never a path component like "." or "..". */
 function sanitizeName(s) {
-    const clean = String(s || "")
+    let clean = String(s || "")
         .replace(/[^\w .\-]+/g, " ")
         .replace(/\s+/g, " ")
         .trim()
-        .replace(/^[.\-]+/, "")
         .slice(0, 48)
+        .replace(/^[.\-\s]+/, "")
         .trim();
-    return clean || "profile";
+    if (!clean || /^\.+$/.test(clean)) return "profile";
+    return clean;
 }
 
 /** Unicode sparkline over numeric values (null gaps -> space). */

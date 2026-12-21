@@ -191,6 +191,14 @@ async function applySave(values) {
 
     // 3. Engine settings (single request, single rebuild).
     if (st) {
+        // A profile change must name an installed profile directory;
+        // anything else (paths, traversal, stale names) never reaches the
+        // engine. An unchanged value is left alone (the diff drops it).
+        if (values.rc_profile && values.rc_profile !== "off" &&
+            values.rc_profile !== st.rc_profile &&
+            !importer.listProfiles().includes(values.rc_profile)) {
+            throw new Error(`unknown correction profile "${values.rc_profile}"`);
+        }
         const desired = {
             mode: values.mode,
             filter: values.filter,

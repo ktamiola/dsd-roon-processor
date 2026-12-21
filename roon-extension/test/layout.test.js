@@ -270,6 +270,11 @@ test("util: sanitizeName, sparkline, fmtDuration", () => {
     assert.equal(sanitizeName("  ../etc/passwd  "), "etc passwd");
     assert.equal(sanitizeName("Living Room #1!"), "Living Room 1");
     assert.equal(sanitizeName(""), "profile");
+    // Never a hidden name or a path component.
+    assert.equal(sanitizeName(". ."), "profile");
+    assert.equal(sanitizeName("- .."), "profile");
+    assert.equal(sanitizeName("..."), "profile");
+    assert.equal(sanitizeName(".hidden"), "hidden");
     assert.equal(sparkline([]), "");
     assert.equal(sparkline([1, 2, 3, 4], 4).length, 4);
     assert.equal(fmtDuration(90061), "1 d 1 h");

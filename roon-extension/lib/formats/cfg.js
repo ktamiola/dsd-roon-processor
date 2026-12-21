@@ -15,6 +15,8 @@
 // L->L / R->R paths); cross-feed and crossover matrices are rejected with a
 // reason, because the engine is a per-channel chain.
 
+const MAX_DELAY_MS = 1000;
+
 /** token "ch" or "ch.weight" -> {ch, weight} (weight 0 means unity). */
 function parseChanWeight(tok) {
     const dot = tok.indexOf(".");
@@ -45,14 +47,22 @@ function parseCfg(text) {
     if (!(rate >= 8000 && rate <= 768000)) throw new Error(`bad cfg sample rate ${head[0]}`);
     if (!Number.isInteger(nIn) || !Number.isInteger(nOut)) throw new Error("bad cfg channel counts");
 
-    // Delay values: nIn + nOut numbers across one or more lines.
+    // Delay values: nIn + nOut numbers across one or more lines. A delay
+    // later becomes `delay * rate` samples of allocation, so untrusted
+    // values are held to 0..MAX_DELAY_MS.
     const delays = [];
     let i = 1;
     while (i < lines.length && delays.length < nIn + nOut) {
         const toks = lines[i].split(/\s+/);
         // A filter file line is not numeric: stop (all-zero delays omitted).
         if (toks.some((t) => !/^-?\d+(\.\d+)?$/.test(t))) break;
-        for (const t of toks) delays.push(parseFloat(t));
+        for (const t of toks) {
+            const d = parseFloat(t);
+            if (!(d >= 0 && d <= MAX_DELAY_MS)) {
+                throw new Error(`cfg delay ${t} ms out of range (0..${MAX_DELAY_MS})`);
+            }
+            delays.push(d);
+        }
         i++;
     }
     const delaysInMs = delays.slice(0, nIn);

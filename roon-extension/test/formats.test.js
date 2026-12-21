@@ -215,6 +215,58 @@ LOW.wav
     assert.throws(() => stereoPlan(parseCfg(text)), /only plain stereo/);
 });
 
+// ----------------------------------------------- hostile input (security)
+
+test("zip: inflating past the declared size is rejected (zip bomb)", () => {
+    // 8 MB of zeros deflates to a few KB; the directory then claims 64 bytes.
+    const zip = buildZip([{ name: "bomb.bin", data: Buffer.alloc(8 * 1024 * 1024), deflate: true }]);
+    const cdOff = zip.readUInt32LE(zip.length - 22 + 16);
+    zip.writeUInt32LE(64, cdOff + 24); // lie about the uncompressed size
+    const [e] = listZip(zip);
+    assert.equal(e.size, 64);
+    assert.throws(() => e.read(), /failed to inflate|inflates to/);
+});
+
+test("zip: declared size larger than the real data is rejected", () => {
+    const zip = buildZip([{ name: "small.bin", data: Buffer.from("x".repeat(4096)), deflate: true }]);
+    const cdOff = zip.readUInt32LE(zip.length - 22 + 16);
+    zip.writeUInt32LE(8192, cdOff + 24);
+    const [e] = listZip(zip);
+    assert.throws(() => e.read(), /inflates to 4096 bytes, directory says 8192/);
+});
+
+test("zip: entry count cap", () => {
+    const entries = [];
+    for (let i = 0; i < 513; i++) entries.push({ name: `e${i}.bin`, data: Buffer.from("x") });
+    assert.throws(() => listZip(buildZip(entries)), /entries/);
+});
+
+test("zip: total declared bytes cap", () => {
+    const names = ["a.bin", "b.bin", "c.bin"];
+    const zip = buildZip(names.map((name) => ({ name, data: Buffer.from("x") })));
+    const cdOff = zip.readUInt32LE(zip.length - 22 + 16);
+    let p = cdOff;
+    for (const name of names) {
+        zip.writeUInt32LE(400 * 1024 * 1024, p + 24); // 400 MB declared each
+        p += 46 + name.length;
+    }
+    assert.throws(() => listZip(zip), /more than/);
+});
+
+test("wav: hostile sample rates rejected", () => {
+    const { wavF32Mono } = require("./helpers");
+    assert.throws(() => parseWav(wavF32Mono([0.5], 0)), /sample rate/);
+    assert.throws(() => parseWav(wavF32Mono([0.5], 4000000)), /sample rate/);
+    assert.equal(parseWav(wavF32Mono([0.5], 768000)).rate, 768000); // bound itself is fine
+});
+
+test("cfg: out-of-range delays rejected", () => {
+    const mk = (d) => `44100 2 2 0\n${d} 0\n0 0\nL.wav\n0\n0.0\n0.0\nR.wav\n0\n1.0\n1.0\n`;
+    assert.throws(() => parseCfg(mk("60000")), /out of range/);
+    assert.throws(() => parseCfg(mk("-5")), /out of range/);
+    assert.equal(stereoPlan(parseCfg(mk("1000"))).L.delayMs, 1000); // the cap itself is fine
+});
+
 test("cfg: weights apply as scale", () => {
     // Convolver token syntax: "<channel>.<weight>" split at the FIRST dot,
     // so "0.0.5" is channel 0 at weight 0.5 and "1.2" is channel 1 at 2.

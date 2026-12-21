@@ -19,11 +19,19 @@ use crate::metrics::now_epoch;
 use dsp_core::filter_design::FilterStyle;
 use dsp_core::pipeline::OutputMode;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// A request is one JSON line; anything longer is not a legitimate client.
+const MAX_LINE_BYTES: u64 = 64 * 1024;
+/// The extension plus a handful of socat sessions; beyond that, refuse
+/// (each client is a thread with a locked stack).
+const MAX_CLIENTS: usize = 16;
+
+static CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn spawn(shared: Arc<Shared>) -> anyhow::Result<()> {
     let path = shared.cfg.control.socket.clone();
@@ -45,12 +53,24 @@ pub fn spawn(shared: Arc<Shared>) -> anyhow::Result<()> {
                 break;
             }
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok((mut stream, _)) => {
+                    if CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
+                        CLIENTS.fetch_sub(1, Ordering::AcqRel);
+                        stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
+                        let _ = writeln!(stream, "{}", json!({"ok": false, "error": "too many control clients"}));
+                        continue;
+                    }
                     let shared = shared.clone();
-                    std::thread::Builder::new()
+                    let spawned = std::thread::Builder::new()
                         .name("control-client".into())
-                        .spawn(move || client(stream, shared))
-                        .ok();
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            client(stream, shared);
+                            CLIENTS.fetch_sub(1, Ordering::AcqRel);
+                        });
+                    if spawned.is_err() {
+                        CLIENTS.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(100));
@@ -66,17 +86,37 @@ pub fn spawn(shared: Arc<Shared>) -> anyhow::Result<()> {
 
 fn client(stream: UnixStream, shared: Arc<Shared>) {
     stream.set_read_timeout(Some(Duration::from_secs(600))).ok();
+    // Replies and the subscribe/levels streams must not block forever on a
+    // peer that stops reading (the timeout is on the socket, so the cloned
+    // writer inherits it).
+    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let mut writer = match stream.try_clone() {
         Ok(w) => w,
         Err(_) => return,
     };
-    let reader = BufReader::new(stream);
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
+    // Each line is read through a `take` limit, so a client cannot grow the
+    // buffer beyond MAX_LINE_BYTES however much it sends.
+    let mut reader = BufReader::new(stream).take(MAX_LINE_BYTES);
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    loop {
+        buf.clear();
+        reader.set_limit(MAX_LINE_BYTES);
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break, // EOF
+            Ok(_) => {
+                if buf.last() != Some(&b'\n') && buf.len() as u64 >= MAX_LINE_BYTES {
+                    let _ = writeln!(writer, "{}", json!({"ok": false, "error": "request line too long"}));
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim();
+        if line.is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
+        let reply = match serde_json::from_str::<Value>(line) {
             Ok(req) => handle(&req, &shared, &mut writer),
             Err(e) => Some(json!({"ok": false, "error": format!("bad json: {e}")})),
         };
@@ -449,7 +489,10 @@ fn apply_one(st: &mut RuntimeSettings, shared: &Arc<Shared>, key: &str, value: &
                 v = "off";
             }
             if v != "off" {
-                anyhow::ensure!(!v.starts_with('.'), "invalid profile name {v}");
+                // A single plain directory name only: "../..", absolute
+                // paths or dotfiles would make the engine load correction
+                // filters from an arbitrary (e.g. guest-writable) directory.
+                anyhow::ensure!(config::is_plain_profile_name(v), "invalid profile name {v}");
                 let dir = shared.cfg.room_correction.dir.join(v);
                 anyhow::ensure!(dir.is_dir(), "no profile directory {}", dir.display());
             }

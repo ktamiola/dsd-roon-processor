@@ -68,26 +68,55 @@ pub fn parse_peq_text(text: &str) -> (Vec<PeqBand>, Vec<String>) {
                 .and_then(|v| v.trim_end_matches(',').parse::<f64>().ok())
         };
         let (fc, gain, q) = (grab("Fc"), grab("Gain"), grab("Q"));
+        // "NaN" and "inf" parse as valid f64s; a band carrying them would
+        // poison the biquad coefficients, so they are rejected here along
+        // with non-positive frequencies and Qs.
         match (fc, gain) {
-            (Some(fc), Some(gain_db)) => bands.push(PeqBand {
-                kind,
-                fc,
-                gain_db,
-                q: q.unwrap_or(0.707),
-            }),
+            (Some(fc), Some(gain_db)) => {
+                let q = q.unwrap_or(0.707);
+                if !fc.is_finite() || fc <= 0.0 || !gain_db.is_finite() || !q.is_finite() || q <= 0.0 {
+                    skipped.push(format!("non-finite or out-of-range values: {lt}"));
+                } else {
+                    bands.push(PeqBand { kind, fc, gain_db, q });
+                }
+            }
             _ => skipped.push(format!("could not parse: {lt}")),
         }
     }
     (bands, skipped)
 }
 
+/// Longest impulse response accepted, seconds. Room-correction FIRs are a
+/// fraction of this; anything longer is a mistake or an attack on memory.
+pub const IR_MAX_SECONDS: u32 = 10;
+
 /// Read a mono impulse response from a WAV file as f64.
+///
+/// The header fields are untrusted (profiles can be hand-made): the sample
+/// rate must be in the engine's range, the duration within IR_MAX_SECONDS,
+/// and the allocation never exceeds what the file can actually hold.
 pub fn read_ir_wav(path: &Path) -> anyhow::Result<(Vec<f64>, u32)> {
+    let file_bytes = std::fs::metadata(path)?.len();
     let mut reader = hound::WavReader::open(path)?;
     let spec = reader.spec();
     anyhow::ensure!(spec.channels >= 1, "empty wav");
+    anyhow::ensure!(
+        (8_000..=768_000).contains(&spec.sample_rate),
+        "unsupported wav sample rate {}",
+        spec.sample_rate
+    );
+    anyhow::ensure!(
+        reader.duration() <= IR_MAX_SECONDS * spec.sample_rate,
+        "impulse response longer than {IR_MAX_SECONDS} s ({} frames at {} Hz)",
+        reader.duration(),
+        spec.sample_rate
+    );
     let ch = spec.channels as usize;
-    let mut out = Vec::with_capacity(reader.len() as usize / ch);
+    // Capacity hint bounded by what the file can physically contain, so a
+    // lying data-chunk size cannot force the allocation on its own.
+    let bytes_per = (spec.bits_per_sample as u64 / 8).max(1);
+    let cap = (reader.len() as u64 / ch as u64).min(file_bytes / bytes_per) as usize;
+    let mut out = Vec::with_capacity(cap);
     match (spec.sample_format, spec.bits_per_sample) {
         (hound::SampleFormat::Float, 32) => {
             for (i, s) in reader.samples::<f32>().enumerate() {
@@ -97,6 +126,7 @@ pub fn read_ir_wav(path: &Path) -> anyhow::Result<(Vec<f64>, u32)> {
             }
         }
         (hound::SampleFormat::Int, bits) => {
+            anyhow::ensure!((8..=32).contains(&bits), "unsupported int wav bit depth {bits}");
             let scale = 1.0 / (1i64 << (bits - 1)) as f64;
             for (i, s) in reader.samples::<i32>().enumerate() {
                 if i % ch == 0 {
@@ -508,6 +538,81 @@ Filter  5: ON  None
         assert_eq!(p.peq_r.len(), 1);
         assert_eq!(p.peq_src_l.as_deref(), Some("room.txt"));
         assert_eq!(p.peq_src_r.as_deref(), Some("room.txt"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn peq_rejects_non_finite_values() {
+        // "NaN"/"inf" parse as f64; they must land in `skipped`, not bands.
+        let text = "Filter  1: ON  PK  Fc  NaN Hz  Gain  -3.0 dB  Q  1.0\n\
+                    Filter  2: ON  PK  Fc  100 Hz  Gain  inf dB  Q  1.0\n\
+                    Filter  3: ON  PK  Fc  -50 Hz  Gain  2.0 dB  Q  1.0\n\
+                    Filter  4: ON  PK  Fc  100 Hz  Gain  2.0 dB  Q  0\n\
+                    Filter  5: ON  PK  Fc  100 Hz  Gain  2.0 dB  Q  1.0\n";
+        let (bands, skipped) = parse_peq_text(text);
+        assert_eq!(bands.len(), 1, "{bands:?}");
+        assert_eq!(skipped.len(), 4, "{skipped:?}");
+    }
+
+    fn write_wav(path: &Path, rate: u32, frames: usize) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: rate,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for _ in 0..frames {
+            w.write_sample(0.1f32).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn ir_wav_rejects_hostile_headers() {
+        let dir = std::env::temp_dir().join(format!("rew-test-hdr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Sample rate outside the engine's range.
+        let bad_rate = dir.join("bad-rate.wav");
+        write_wav(&bad_rate, 4_000, 16);
+        let err = read_ir_wav(&bad_rate).unwrap_err().to_string();
+        assert!(err.contains("sample rate"), "{err}");
+
+        // Duration above IR_MAX_SECONDS (small file, low rate).
+        let too_long = dir.join("too-long.wav");
+        write_wav(&too_long, 8_000, 8_000 * (IR_MAX_SECONDS as usize) + 1);
+        let err = read_ir_wav(&too_long).unwrap_err().to_string();
+        assert!(err.contains("longer than"), "{err}");
+
+        // A data chunk that lies about its size: the allocation is clamped
+        // to the real file size and the short read is just the real data.
+        let lying = dir.join("lying.wav");
+        write_wav(&lying, 48_000, 16);
+        let mut bytes = std::fs::read(&lying).unwrap();
+        // data chunk size lives in the last 4 bytes before the samples
+        // (offset 40 for a canonical 44-byte header).
+        bytes[40..44].copy_from_slice(&(u32::MAX / 2).to_le_bytes());
+        std::fs::write(&lying, &bytes).unwrap();
+        match read_ir_wav(&lying) {
+            Ok((ir, rate)) => {
+                assert_eq!(rate, 48_000);
+                assert!(ir.len() <= 16, "clamped read, got {} samples", ir.len());
+            }
+            Err(e) => {
+                // hound may reject the inconsistent header outright; both
+                // outcomes keep memory bounded.
+                let msg = e.to_string();
+                assert!(!msg.is_empty(), "{msg}");
+            }
+        }
+
+        // Valid input still loads.
+        let good = dir.join("good.wav");
+        write_wav(&good, 48_000, 64);
+        let (ir, rate) = read_ir_wav(&good).unwrap();
+        assert_eq!((ir.len(), rate), (64, 48_000));
+
         std::fs::remove_dir_all(&dir).ok();
     }
 

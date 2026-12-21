@@ -378,6 +378,17 @@ pub fn state_file() -> PathBuf {
         .unwrap_or_else(|| "/var/lib/dsd-engine/state.json".into())
 }
 
+/// A room-correction profile is a single visible directory name inside the
+/// filters dir: no separators, no leading dot (staging/trash areas) and
+/// nothing `Path::join` could turn into a path outside it ("..", absolute
+/// paths, NUL). "off" is handled by the callers before this check.
+pub fn is_plain_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', '\0'])
+}
+
 pub fn load_state(cfg: &Config) -> anyhow::Result<RuntimeSettings> {
     let mut s = RuntimeSettings::from_config(cfg)?;
     let sf = state_file();
@@ -394,7 +405,42 @@ pub fn load_state(cfg: &Config) -> anyhow::Result<RuntimeSettings> {
     if s.rc_profile == "bypass" {
         s.rc_profile = "off".into();
     }
+    // A persisted profile name that could point outside the filters dir is
+    // never loaded (the control socket refuses such names too).
+    if s.rc_profile != "off" && !is_plain_profile_name(&s.rc_profile) {
+        tracing::warn!("ignoring invalid persisted profile name {:?}", s.rc_profile);
+        s.rc_profile = "off".into();
+    }
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plain_profile_name;
+
+    #[test]
+    fn profile_names_are_single_plain_components() {
+        for ok in ["living-room", "Living Room 1", "a", &"x".repeat(64)] {
+            assert!(is_plain_profile_name(ok), "{ok:?} should be accepted");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".trash",
+            ".staging-abc",
+            "a/b",
+            "../b",
+            "a/../..",
+            "/etc",
+            "/srv/dsd-engine/inbox/x",
+            "a\\b",
+            "a\0b",
+            &"x".repeat(65),
+        ] {
+            assert!(!is_plain_profile_name(bad), "{bad:?} should be rejected");
+        }
+    }
 }
 
 pub fn save_state(s: &RuntimeSettings) {

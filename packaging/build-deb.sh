@@ -77,8 +77,11 @@ deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-securit
 EOF
         fi
         apt-get update -q
+        # The runtime libs (:arm64) let dpkg-shlibdeps compute the foreign
+        # package's Depends (the bundled node needs libatomic/libstdc++).
         apt-get install -y -q --no-install-recommends \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross libasound2-dev:arm64
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross libasound2-dev:arm64 \
+            libstdc++6:arm64 libatomic1:arm64 libgcc-s1:arm64
     fi
 fi
 
@@ -239,7 +242,7 @@ if command -v dpkg-shlibdeps >/dev/null 2>&1; then
 fi
 if [ -z "$DEPS" ]; then
     echo "(dpkg-shlibdeps unavailable or failed; using the manual dependency list)"
-    DEPS="libasound2t64 (>= 1.0.16) | libasound2 (>= 1.0.16), libc6 (>= 2.34), libstdc++6, libgcc-s1"
+    DEPS="libasound2t64 (>= 1.0.16) | libasound2 (>= 1.0.16), libc6 (>= 2.34), libstdc++6, libgcc-s1, libatomic1"
 fi
 
 INSTALLED_KB="$(du -ks "$STAGE" | cut -f1)"

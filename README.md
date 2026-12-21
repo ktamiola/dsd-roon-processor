@@ -68,7 +68,7 @@ branch-free AVX-512 trellis (bitonic keyed selection, states in registers).
 - `scripts/ntf_design.py` - designs the modulator NTFs (optimized zeros,
   H-inf-controlled Butterworth poles) and writes `modulators/*.toml`.
 - `roon-extension/` - Roon settings/status extension, room-correction
-  importer (SMB inbox), performance/stability history and the dashboard.
+  importer (SMB inbox) and performance/stability history.
   `node --test test/` runs its suite.
 - `deploy/` - config, systemd units, `deploy.sh`, `setup-share.sh` (SMB
   inbox), `soak.py`.
@@ -243,8 +243,7 @@ The status JSON has a `source` object (`kind` pcm/native/dop, `label`,
 `format`, `frame_rate`, `dsd_rate`, `pcm_rate`, and `check` once the packing
 check concludes), and `stage_speed.capture` / `busy_pct.capture` for the
 decode load. The extension's status line reads
-`DSD256 -> PCM 352.8 kHz | apodizing-mp | RC off | 99x | stable 2 d`; the
-dashboard's Source stage shows the DSD rate and how it arrived.
+`DSD256 -> PCM 352.8 kHz | apodizing-mp | RC off | 99x | stable 2 d`.
 
 `scripts/dsd_e2e.py` (run on the server from a built checkout) tests all of
 it without a sound: a second engine instance captures from the spare
@@ -328,23 +327,15 @@ second; re-enable the direct MA-3 zone in Roon. Re-cutover: disable that zone,
 
 ## Now-playing display
 
-The MA3's OLED shows artist/track metadata only when playing through its NET
-(streamer) input; USB Audio carries no metadata, so with the engine in the
-path the MA3 panel shows input/rate/volume only. Two ways to see the title:
-
-- **Dashboard** (served by the extension): `http://<server-ip>:8088` on any
-  phone, tablet or spare screen. Mark Levinson-styled black glass: album art
-  with a blurred backdrop, dot-matrix clock, a **live LED waveform** and an
-  illuminated **signal path rail** (Source -> Correction -> Upsampler ->
-  Quantizer/Modulator -> Output -> Engine) with per-stage LED dots and a
-  traveling light pulse. OLED-friendly; honors prefers-reduced-motion.
-- **Live waveform stream**: the engine's capture thread writes one envelope
-  point per ALSA period (~10 ms) into a lock-free ring; the control socket
-  streams them (`{"cmd":"levels"}`, 25 ms batches) and the extension bridges
-  to browsers via WebSocket at `/ws` (~35-50 ms glass-to-glass). JSON at
-  `/data.json`, art at `/art/<image_key>`.
-- **Roon Displays** (native): Settings -> Displays in Roon shows now-playing
-  with artwork on any Chromecast or web browser.
+A DAC's front panel usually shows input/rate only over USB (the MA3's OLED
+shows metadata only on its NET input), and the extension deliberately runs
+no web server: **Roon Displays** (Settings -> Displays in Roon) is the way
+to see now-playing with artwork on any Chromecast or web browser. The
+extension's Roon status line carries the signal path and health summary
+(`44.1 kHz -> PCM 352.8 kHz | apodizing-mp | RC living-room | 296x |
+stable 3 d`). The engine still exposes a live waveform-envelope stream on
+its local control socket (`{"cmd":"levels"}`, one point per ~10 ms ALSA
+period, 25 ms batches) as a diagnostic.
 
 ## Seeks and track skips
 
@@ -437,9 +428,6 @@ to 384 kHz the buffer held at 185 ms with one step in 150 s.
   `{"cmd":"set","values":{...}}` (several keys, one pipeline rebuild),
   `reset_counters`, `reload`, `subscribe`, `levels`. Settings persist in
   `/var/lib/dsd-engine/state.json`.
-- LAN API on the dashboard port: `GET /api/layout.json` (the settings page
-  as JSON, for diagnostics) and `POST /api/save {"values":{...}}` (same
-  code path as Save in Roon).
 - Deploy after changes: `deploy/deploy.sh [host] [--force]` (rsync → build
   on the server with `-C target-cpu=znver4`, stamping the engine's version
   with the local commit → Rust + node tests → install engine, tool and

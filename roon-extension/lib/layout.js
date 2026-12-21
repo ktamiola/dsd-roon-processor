@@ -317,14 +317,6 @@ function buildLayout(ctx) {
             ])
         );
     }
-    if (ctx.zones && ctx.zones.length > 0) {
-        adv.push(
-            dd("Now-playing zone", "The Roon zone the dashboard and status line follow.", "np_zone", [
-                { title: "Automatic — zone name matches the DAC or Loopback", value: "" },
-                ...ctx.zones.map((z) => ({ title: z.name, value: z.id })),
-            ])
-        );
-    }
     adv.push(
         label(
             `${cpuLine(st)} · cores io ${st?.cores?.io ?? "?"}, workers ${(st?.cores?.workers || []).join("+")}, modulators ${(st?.cores?.sdm || []).join("+")}`

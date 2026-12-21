@@ -206,7 +206,7 @@ cp -a "$NODE_PKG_DIR" "$OPT/node"
 rm -rf "$OPT/node/include" "$OPT/node/share/doc" "$OPT/node/lib/node_modules/npm/docs"
 
 # Extension app + production node_modules from the lockfile.
-install -m644 roon-extension/app.js roon-extension/dashboard.html \
+install -m644 roon-extension/app.js \
     roon-extension/package.json roon-extension/package-lock.json "$OPT/extension/"
 install -d "$OPT/extension/lib/formats"
 install -m644 roon-extension/lib/*.js "$OPT/extension/lib/"
@@ -265,9 +265,9 @@ Description: Multi-core upsampling and room-correction engine for Roon
  (352.8/384 kHz or 176.4/192 kHz) or the engine's own DSD64/DSD128 over DoP.
  DSD sources (DSD64..DSD512, native or DoP) are decoded on the fly. Includes
  a Roon extension with structured settings, a guided SMB import for REW
- correction profiles, performance/stability history and a now-playing
- dashboard. CPU-specific code paths (AMD Zen 4/5 AVX-512 kernels, AVX2+FMA,
- ARM NEON) are selected at runtime.
+ correction profiles and performance/stability history. CPU-specific code
+ paths (AMD Zen 4/5 AVX-512 kernels, AVX2+FMA, ARM NEON) are selected at
+ runtime.
  .
  After installing, run: sudo dsd-engine-setup
 EOF

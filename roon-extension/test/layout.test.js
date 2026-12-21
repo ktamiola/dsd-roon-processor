@@ -320,14 +320,9 @@ test("layout: one CPU line replaces the AVX-512 flags", () => {
     assert.ok(labelsOf(v3).some((t) => t.includes("Intel hybrid (P+E) · portable code")));
 });
 
-test("layout: now-playing zone picker appears with known zones", () => {
-    const zones = [{ id: "z1", name: "Meitner" }, { id: "z2", name: "Kitchen" }];
-    const l = buildLayout({ ...ctx({ mode: "pcm", np_zone: "" }), zones });
-    const row = flatten(l.layout).find((i) => i.setting === "np_zone");
-    assert.ok(row, "np_zone dropdown present");
-    assert.equal(row.values.length, 3); // automatic + 2 zones
-    assert.equal(row.values[0].value, "");
-    // No zones known (engine-only context, tests): no picker.
-    const none = buildLayout(ctx({ mode: "pcm" }));
-    assert.ok(!settingsOf(none).includes("np_zone"));
+test("layout: no web/dashboard settings remain", () => {
+    const l = buildLayout(ctx({ mode: "pcm" }));
+    assert.ok(!settingsOf(l).includes("np_zone"));
+    const all = JSON.stringify(l.layout);
+    assert.ok(!/dashboard|8088/i.test(all), "no dashboard references in the layout");
 });

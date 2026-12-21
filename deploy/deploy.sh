@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploy the DSD Roon processor to the Roon server: engine + dsd-tool +
-# modulators + Roon extension (settings/import/dashboard).
+# modulators + Roon extension (settings/import).
 #
 # Usage: deploy/deploy.sh [host] [--force]
 #   host     ssh host (default: roon)
@@ -62,7 +62,8 @@ chown -R dsdengine:audio /etc/dsd-engine
 
 # Extension app: keep config.json (pairing token) and node_modules.
 install -d /opt/roon-extension-dsd-engine/app/lib/formats
-install -m644 roon-extension/app.js roon-extension/package.json roon-extension/dashboard.html /opt/roon-extension-dsd-engine/app/
+install -m644 roon-extension/app.js roon-extension/package.json /opt/roon-extension-dsd-engine/app/
+rm -f /opt/roon-extension-dsd-engine/app/dashboard.html /opt/roon-extension-dsd-engine/app/lib/dashboard.js
 install -m644 roon-extension/lib/*.js /opt/roon-extension-dsd-engine/app/lib/
 install -m644 roon-extension/lib/formats/*.js /opt/roon-extension-dsd-engine/app/lib/formats/
 chown -R dsdengine:audio /opt/roon-extension-dsd-engine/app

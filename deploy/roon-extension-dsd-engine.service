@@ -1,5 +1,5 @@
 [Unit]
-Description=Roon extension for the DSD engine (settings, import, dashboard)
+Description=Roon extension for the DSD engine (settings, room-correction import)
 After=network-online.target dsd-engine.service
 Wants=dsd-engine.service
 

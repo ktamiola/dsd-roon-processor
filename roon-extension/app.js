@@ -2,41 +2,27 @@
 
 // Roon extension for the DSD engine: structured settings (output, filter,
 // modulator, room correction with guided SMB import, live performance and
-// stability sections), status line and the now-playing dashboard.
+// stability sections) and the Roon status line.
 //
 // Talks newline-delimited JSON to the engine's Unix socket. Pairing token
 // and the extension's own config live in config.json in the working
 // directory.
 
-const fs = require("fs");
-const path = require("path");
 const RoonApi = require("node-roon-api");
 const RoonApiStatus = require("node-roon-api-status");
-const RoonApiTransport = require("node-roon-api-transport");
-let RoonApiImage = null;
-try {
-    RoonApiImage = require("node-roon-api-image");
-} catch {
-    // Album art disabled; the dashboard falls back to a machined placeholder.
-}
 const { version } = require("./package.json");
 const { EngineClient } = require("./lib/engine");
 const SettingsService = require("./lib/settings-service");
 const { buildLayout } = require("./lib/layout");
 const { Importer } = require("./lib/importer");
 const { Stats } = require("./lib/stats");
-const { startDashboard } = require("./lib/dashboard");
 const { kHz, sourceLabel, fmtDuration, sanitizeName } = require("./lib/util");
 
 const SOCKET = process.env.DSD_ENGINE_SOCKET || "/run/dsd-engine/control.sock";
-const DASHBOARD_PORT = Number(process.env.DASHBOARD_PORT || 8088);
 const INBOX_DIR = process.env.DSD_INBOX || "/srv/dsd-engine/inbox";
 const FILTERS_DIR = process.env.DSD_FILTERS || "/etc/dsd-engine/filters";
 const DSD_TOOL = process.env.DSD_TOOL || "/opt/dsd-engine/bin/dsd-tool";
 const STATE_DIR = process.env.EXT_STATE_DIR || "/var/lib/dsd-engine/extension";
-// Automatic now-playing zone matching (used until a zone is pinned in the
-// settings): the loopback zone or a zone named after this install's DAC.
-const ZONE_MATCH = /meitner|loopback|ma-?3/i;
 
 const log = (message) => console.log(message);
 
@@ -60,61 +46,6 @@ async function refreshOptions() {
     return optionsCache;
 }
 
-// --------------------------------------------------- now playing (dashboard)
-
-let nowPlaying = null; // { zone, state, title, artist, album, length, seek, image_key }
-let pairedCore = null;
-// Every zone the Core reports (for the "Now-playing zone" picker).
-const zones = new Map(); // zone_id -> display_name
-// Pinned zone (np_zone setting, persisted in config.json); null = automatic
-// matching by name (ZONE_MATCH).
-let npZoneId = null;
-
-function recordZone(z) {
-    if (z?.zone_id && z.display_name) zones.set(z.zone_id, z.display_name);
-}
-
-function zoneMatches(z) {
-    if (npZoneId) return z.zone_id === npZoneId;
-    const names = [z.display_name || "", ...(z.outputs || []).map((o) => o.display_name || "")];
-    if (names.some((n) => ZONE_MATCH.test(n))) return true;
-    // Also match the configured DAC's name (zone and DAC names usually share
-    // a word on any-DAC installs).
-    const dac = (engine.status?.dac?.name || "").toLowerCase();
-    if (dac.length >= 3) {
-        for (const n of names) {
-            const ln = n.toLowerCase();
-            if (ln.length >= 3 && (ln.includes(dac) || dac.includes(ln))) return true;
-        }
-    }
-    return false;
-}
-
-function updateZone(z) {
-    recordZone(z);
-    if (!zoneMatches(z)) return;
-    // Several zone objects can match (grouped zones, secondary loopback
-    // entries): never let an inactive one clobber an actively playing one.
-    if (nowPlaying && nowPlaying.zone_id !== z.zone_id) {
-        const candActive = z.state === "playing" || z.state === "paused";
-        const curActive = nowPlaying.state === "playing" || nowPlaying.state === "paused";
-        if (curActive && !candActive) return;
-    }
-    const np = z.now_playing;
-    nowPlaying = {
-        zone: z.display_name,
-        zone_id: z.zone_id,
-        state: z.state,
-        title: np?.three_line?.line1 || null,
-        artist: np?.three_line?.line2 || null,
-        album: np?.three_line?.line3 || null,
-        length: np?.length ?? null,
-        seek: z.seek_position ?? null,
-        image_key: (RoonApiImage && np?.image_key) || null,
-        updated: Date.now(),
-    };
-}
-
 // ------------------------------------------------------------ Roon pairing
 
 const roon = new RoonApi({
@@ -126,35 +57,11 @@ const roon = new RoonApi({
     log_level: "none",
     core_paired: (core) => {
         log(`paired with Roon Core "${core.display_name}"`);
-        pairedCore = core;
-        core.services.RoonApiTransport.subscribe_zones((response, msg) => {
-            if (response === "Subscribed") {
-                zones.clear();
-                (msg.zones || []).forEach(updateZone);
-            } else if (response === "Changed") {
-                (msg.zones_added || []).forEach(updateZone);
-                (msg.zones_changed || []).forEach(updateZone);
-                for (const s of msg.zones_seek_changed || []) {
-                    if (nowPlaying && s.zone_id === nowPlaying.zone_id) {
-                        nowPlaying.seek = s.seek_position;
-                    }
-                }
-                for (const zid of msg.zones_removed || []) {
-                    zones.delete(zid);
-                    if (nowPlaying && zid === nowPlaying.zone_id) {
-                        nowPlaying = null;
-                    }
-                }
-            }
-        });
     },
     core_unpaired: () => {
         log("unpaired from Roon Core");
-        pairedCore = null;
-        nowPlaying = null;
     },
 });
-npZoneId = roon.load_config("np_zone") || null;
 
 const statusService = new RoonApiStatus(roon);
 
@@ -199,7 +106,6 @@ function engineValues(st) {
 /** Fresh full values dict (persisted + one-shot defaults + import defaults). */
 function currentValues() {
     const vals = { ...ONE_SHOT_DEFAULTS, ...engineValues(engine.status) };
-    vals.np_zone = npZoneId || "";
     const imp = importer.getState();
     const first = imp.ready[0];
     if (first) {
@@ -230,27 +136,16 @@ function ctxFor(values, saveError) {
         engineError: engine.status ? null : engine.lastError || "engine unreachable",
         saveError,
         version,
-        zones: [...zones.entries()]
-            .map(([id, name]) => ({ id, name }))
-            .sort((a, b) => a.name.localeCompare(b.name)),
     };
 }
 
 // ----------------------------------------------------------- save handling
 
-/** Apply a Save from the settings page (also used by POST /api/save). */
+/** Apply a Save from the settings page. */
 async function applySave(values) {
     const results = [];
     const st = engine.status;
     let needsReload = false;
-
-    // 0. Now-playing zone (extension-local, persisted in config.json).
-    if (values.np_zone !== undefined && String(values.np_zone || "") !== String(npZoneId || "")) {
-        npZoneId = values.np_zone || null;
-        roon.save_config("np_zone", npZoneId);
-        nowPlaying = null; // re-resolved by the next zone push
-        results.push(npZoneId ? `now-playing zone pinned to "${zones.get(npZoneId) || npZoneId}"` : "now-playing zone set to automatic");
-    }
 
     // 1. Manage profiles (rename/delete with confirmation).
     if (
@@ -387,8 +282,7 @@ const settingsService = new SettingsService(roon, {
                 const persisted = engineValues(engine.status);
                 dirty = ENGINE_VALUE_KEYS.some(
                     (k) => persisted[k] != null && String(values[k]) !== String(persisted[k])
-                ) || values.imp_action !== "no" || values.mg_action !== "none" || values.reset_counters !== "no"
-                    || String(values.np_zone ?? "") !== String(npZoneId ?? "");
+                ) || values.imp_action !== "no" || values.mg_action !== "none" || values.reset_counters !== "no";
                 const src = importer.getState().ready.find((s) => s.id === values.imp_source) || importer.getState().ready[0];
                 if (src) importer.maybeStage(src.id, channelChoices(values));
                 req.send_complete("Success", { settings: buildLayout(ctxFor(values)) });
@@ -443,7 +337,6 @@ setInterval(async () => {
 }, 3000);
 
 roon.init_services({
-    required_services: RoonApiImage ? [RoonApiTransport, RoonApiImage] : [RoonApiTransport],
     provided_services: [settingsService, statusService],
 });
 
@@ -501,51 +394,6 @@ importer.on("changed", () => {
 stats.emitChanged = () => {
     lastPushed = "";
 };
-
-// ------------------------------------------------------- dashboard server
-
-// Small in-memory album-art cache: image_key -> { type, body }.
-const artCache = new Map();
-const ART_CACHE_MAX = 20;
-
-function fetchArt(key) {
-    return new Promise((resolve, reject) => {
-        if (artCache.has(key)) return resolve(artCache.get(key));
-        if (!pairedCore || !RoonApiImage || !pairedCore.services.RoonApiImage) {
-            return reject(new Error("image service unavailable"));
-        }
-        pairedCore.services.RoonApiImage.get_image(
-            key,
-            { scale: "fit", width: 1024, height: 1024, format: "image/jpeg" },
-            (err, type, body) => {
-                if (err) return reject(new Error(String(err)));
-                const entry = { type: type || "image/jpeg", body };
-                artCache.set(key, entry);
-                while (artCache.size > ART_CACHE_MAX) {
-                    artCache.delete(artCache.keys().next().value);
-                }
-                resolve(entry);
-            }
-        );
-    });
-}
-
-startDashboard({
-    port: DASHBOARD_PORT,
-    socketPath: SOCKET,
-    engine,
-    getNowPlaying: () => nowPlaying,
-    fetchArt,
-    getLayout: async () => {
-        await refreshOptions();
-        return buildLayout(ctxFor(currentValues()));
-    },
-    applySave: async (values) => {
-        const merged = { ...currentValues(), ...values };
-        return applySave(merged);
-    },
-    log,
-});
 
 // ------------------------------------------------- registration with Roon
 

@@ -1,7 +1,7 @@
 "use strict";
 
 // Engine client: one persistent `subscribe` stream (status every 2 s) shared
-// by the status line, settings page, stats sampler and dashboard, plus
+// by the status line, settings page and stats sampler, plus
 // one-shot requests for set/list/events/reset_counters.
 
 const net = require("net");

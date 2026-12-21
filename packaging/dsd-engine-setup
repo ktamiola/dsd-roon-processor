@@ -266,7 +266,6 @@ else
     [ "$WAS_ACTIVE" = 1 ] && say "note: dsd-engine was stopped for the probe"
 fi
 
-IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 say ""
 say "=== next, in the Roon app (two minutes)"
 say "  1. Settings -> Audio: under this server, enable 'Loopback PCM' (hw:CARD=Loopback,DEV=0)"
@@ -276,4 +275,4 @@ say "  3. Zone Device Setup: DSP off, max sample rate/bit depth at defaults,"
 say "     DSD Playback Strategy: Native (the engine decodes DSD itself)."
 say "  4. Settings -> Extensions: enable 'DSD Engine' (settings + room correction)."
 say ""
-say "dashboard: http://${IP:-<server-ip>}:8088    engine log: journalctl -u dsd-engine -f"
+say "engine log: journalctl -u dsd-engine -f    status: systemctl status dsd-engine"

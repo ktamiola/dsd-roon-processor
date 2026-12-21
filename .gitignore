@@ -8,5 +8,9 @@
 .DS_Store
 node_modules
 __pycache__/
+*.pyc
 /dist
 /packaging/.cache
+# Roon pairing token (written by node-roon-api at runtime)
+roon-extension/config.json
+.cursor/

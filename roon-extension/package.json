@@ -1,8 +1,14 @@
 {
   "name": "roon-extension-dsd-engine",
-  "version": "1.4.0-beta.1",
+  "version": "1.4.0-beta.2",
   "private": true,
   "description": "Roon settings, room-correction import and performance/stability reporting for the DSD engine (any USB DAC)",
+  "license": "MIT",
+  "author": "Kamil Tamiola",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ktamiola/dsd-roon-processor.git"
+  },
   "main": "app.js",
   "engines": {
     "node": ">=22"
@@ -13,7 +19,6 @@
   },
   "dependencies": {
     "node-roon-api": "github:RoonLabs/node-roon-api",
-    "node-roon-api-settings": "github:RoonLabs/node-roon-api-settings",
     "node-roon-api-status": "github:RoonLabs/node-roon-api-status"
   }
 }

@@ -23,6 +23,10 @@ echo "=== inbox directory"
 install -d -o dsdengine -g audio -m 2775 /srv/dsd-engine /srv/dsd-engine/inbox /srv/dsd-engine/inbox/Imported
 
 echo "=== smb.conf"
+if [ -f /etc/samba/smb.conf ] && ! cmp -s "$HERE/samba/smb.conf" /etc/samba/smb.conf; then
+  cp -p /etc/samba/smb.conf "/etc/samba/smb.conf.bak.$(date +%Y%m%d%H%M%S)"
+  echo "existing /etc/samba/smb.conf backed up alongside it"
+fi
 install -m644 "$HERE/samba/smb.conf" /etc/samba/smb.conf
 testparm -s >/dev/null
 
@@ -55,4 +59,5 @@ smbclient -N -L localhost 2>/dev/null | grep -E "dsd-(inbox|profiles)" || {
   echo "shares not visible!" >&2
   exit 1
 }
-echo "OK: connect from Finder with  Cmd+K  ->  smb://<server-ip>/dsd-inbox  (or smb://roon.local)"
+ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
+echo "OK: connect from Finder with  Cmd+K  ->  smb://${ADDR:-<server-ip>}/dsd-inbox  (or smb://$(hostname).local)"

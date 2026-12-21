@@ -52,8 +52,9 @@ const roon = new RoonApi({
     extension_id: "local.dsd.engine",
     display_name: "DSD Engine",
     display_version: version,
-    publisher: "Kamil",
+    publisher: "Kamil Tamiola",
     email: "roon-extension-dsd-engine@localhost",
+    website: "https://github.com/ktamiola/dsd-roon-processor",
     log_level: "none",
     core_paired: (core) => {
         log(`paired with Roon Core "${core.display_name}"`);

@@ -321,6 +321,7 @@ fn status(shared: &Arc<Shared>) -> Value {
         "sdm_resets": m.sdm_resets.load(Ordering::Relaxed),
         "limited": m.limited.load(Ordering::Relaxed),
         "pcm_clips": m.pcm_clips.load(Ordering::Relaxed),
+        "stream_gaps": m.stream_gaps.load(Ordering::Relaxed),
         "busy_pct": {"worker_l": busy[0], "worker_r": busy[1], "sdm_l": busy[2], "sdm_r": busy[3], "output": busy[4]},
         "sessions": m.sessions.load(Ordering::Relaxed),
         "session": m.session_info.lock().unwrap().clone(),

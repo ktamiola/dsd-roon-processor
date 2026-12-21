@@ -186,6 +186,28 @@ path the MA3 panel shows input/rate/volume only. Two ways to see the title:
 - **Roon Displays** (native): Settings -> Displays in Roon shows now-playing
   with artwork on any Chromecast or web browser.
 
+## Seeks and track skips
+
+Roon keeps the loopback running through a seek or a skip: the old stream
+stops dead mid-waveform, 50-100 ms of digital silence follow, and the new
+stream starts at full level (39 scrubs captured: cuts at -26 dBFS median,
+up to -10 dBFS, and no loopback stop, so the supervisor never sees them).
+Passed through unchanged, both edges reach the MA3 as clicks. The capture
+thread holds back 12 ms of audio; when both channels sit at exact zero for
+2 ms it fades out the 10 ms leading into the silence and fades in the first
+5 ms after it (raised cosine). Only digital silence holds both channels at
+exact zero, so other audio is untouched; a track that starts out of digital
+silence gets the same 5 ms fade-in. Passthrough mode skips this to stay
+bit-exact. The status field `stream_gaps` counts the gaps faded.
+
+A skip to a different sample rate is different: Roon closes and reopens the
+loopback, and the engine rebuilds its session (as it does for a settings
+change). The new session's stream waits until the old one has played out to
+the end of its fade. When the DAC rate changes too (352.8 <-> 384 kHz in PCM
+mode), the DAC plays out its buffer before it closes, so the MA3's USB stream
+never stops mid-waveform, and after reopening it gets 100 ms of silence to
+re-lock before the music starts.
+
 ## Performance and stability reporting
 
 - The **Performance** section in the settings page shows the live

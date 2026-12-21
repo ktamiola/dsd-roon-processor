@@ -5,6 +5,7 @@
 
 pub mod biquad;
 pub mod convolution;
+pub mod declick;
 pub mod dither;
 pub mod dop;
 pub mod filter_design;

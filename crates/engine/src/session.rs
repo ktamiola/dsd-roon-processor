@@ -9,6 +9,7 @@ use crate::metrics::{BusyMeter, Metrics};
 use crate::rt;
 use alsa::pcm::{Access, Format, HwParams, PCM};
 use alsa::{Direction, ValueOr};
+use dsp_core::declick::Declicker;
 use dsp_core::dop::DopPacker;
 use dsp_core::pipeline::{BackChain, ChainConfig, FrontChain, OutputMode};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -98,6 +99,21 @@ fn open_dac(cfg: &Config, rate: u32) -> anyhow::Result<Dac> {
     })
 }
 
+/// Silence the DAC plays after it (re)opens before a stream may start: the
+/// MA3 re-locks to a new rate during it.
+const RESYNC_MS: usize = 100;
+
+/// Close the DAC only after it has played what it holds (the end of the last
+/// stream's fade-out, then silence): the MA3's USB stream must never stop
+/// mid-waveform.
+fn close_dac(dac: &mut Option<Dac>) {
+    if let Some(d) = dac.take() {
+        if let Err(e) = d.pcm.drain() {
+            tracing::debug!("DAC drain before close: {e}");
+        }
+    }
+}
+
 struct ClockPi {
     integ: f64,
     last_write: Instant,
@@ -174,8 +190,16 @@ fn output_main(
     let mut dac: Option<Dac> = None;
     let mut idle_rate = initial_rate;
     let mut idle_dop = initial_dop;
+    let mut idle_dirty = false;
     let mut active: Option<OutputSpec> = None;
+    // The next session's stream. Its predecessor is stopped before it is
+    // built, so what is left in the active rings is that session's faded-out
+    // tail: it plays to the end before the switch.
+    let mut pending: Option<OutputSpec> = None;
     let mut prefilling = true;
+    // Silence still owed to the DAC since it (re)opened; no stream starts
+    // before it has been played.
+    let mut resync_left = 0usize;
     let mut last_iter = Instant::now();
     // DAC idle-release state (keep_dac_open = false).
     let mut idle_since = Instant::now();
@@ -202,27 +226,26 @@ fn output_main(
                 OutputMsg::Idle { dac_rate, dop } => {
                     idle_rate = dac_rate;
                     idle_dop = dop;
-                    if active.is_none() {
-                        if let Some(d) = &dac {
-                            if d.rate != idle_rate {
-                                dac = None; // reopen below
-                            }
-                        }
-                    }
+                    idle_dirty = true;
                 }
-                OutputMsg::New(spec) => {
-                    idle_rate = spec.dac_rate;
-                    idle_dop = spec.dop;
-                    if let Some(d) = &dac {
-                        if d.rate != spec.dac_rate {
-                            dac = None;
-                        }
-                    }
-                    pi.reset();
-                    prefilling = true;
-                    active = Some(spec);
-                    released = false;
-                    idle_since = Instant::now();
+                OutputMsg::New(spec) => pending = Some(spec),
+            }
+        }
+        if active.is_none() {
+            if let Some(spec) = pending.take() {
+                idle_rate = spec.dac_rate;
+                idle_dop = spec.dop;
+                idle_dirty = false;
+                if dac.as_ref().is_some_and(|d| d.rate != spec.dac_rate) {
+                    close_dac(&mut dac); // reopened below
+                }
+                pi.reset();
+                prefilling = true;
+                active = Some(spec);
+            } else if idle_dirty {
+                idle_dirty = false;
+                if dac.as_ref().is_some_and(|d| d.rate != idle_rate) {
+                    close_dac(&mut dac);
                 }
             }
         }
@@ -248,7 +271,10 @@ fn output_main(
         // (Re)open the DAC as needed.
         if dac.is_none() {
             match open_dac(&cfg, active.as_ref().map(|s| s.dac_rate).unwrap_or(idle_rate)) {
-                Ok(d) => dac = Some(d),
+                Ok(d) => {
+                    resync_left = d.rate as usize * RESYNC_MS / 1000;
+                    dac = Some(d);
+                }
                 Err(e) => {
                     tracing::error!("DAC open failed: {e}; retrying in 1s");
                     std::thread::sleep(std::time::Duration::from_secs(1));
@@ -273,7 +299,7 @@ fn output_main(
                 OutputStream::Dsd { l, r } => l.is_abandoned() && r.is_abandoned(),
                 OutputStream::Pcm { l, r } => l.is_abandoned() && r.is_abandoned(),
             };
-            if prefilling && (avail_frames >= spec.prefill_frames || ended) {
+            if prefilling && resync_left == 0 && (avail_frames >= spec.prefill_frames || ended) {
                 prefilling = false;
                 tracing::info!("output: stream started ({} frames buffered)", avail_frames);
             }
@@ -341,6 +367,7 @@ fn output_main(
                 frame_buf.resize(period * 2, 0);
             }
         }
+        resync_left = resync_left.saturating_sub(period);
         busy.add_busy(t0.elapsed());
         busy.maybe_publish(&metrics);
 
@@ -506,9 +533,16 @@ impl Session {
                     .name("capture".into())
                     .spawn(move || {
                         rt::setup_thread("capture", Some(cfg2.threads.io_core), cfg2.threads.rt.then_some(72));
-                        if let Err(e) =
-                            capture_thread(&cfg2, fs_in, capture_format, cap_pl, cap_pr, &stop, &metrics)
-                        {
+                        if let Err(e) = capture_thread(
+                            &cfg2,
+                            fs_in,
+                            capture_format,
+                            !passthrough,
+                            cap_pl,
+                            cap_pr,
+                            &stop,
+                            &metrics,
+                        ) {
                             tracing::warn!("capture ended: {e}");
                             failed.store(true, Ordering::Relaxed);
                         }
@@ -554,10 +588,12 @@ impl Session {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_thread(
     cfg: &Config,
     rate: u32,
     format: CaptureFormat,
+    declick_gaps: bool,
     mut prod_l: Producer<f64>,
     mut prod_r: Producer<f64>,
     stop: &AtomicBool,
@@ -586,40 +622,35 @@ fn capture_thread(
     let mut raw_i32 = vec![0i32; period_frames * 2];
     let mut raw_i16 = vec![0i16; period_frames * 2];
     let mut raw_f32 = vec![0f32; period_frames * 2];
-    let mut l = vec![0f64; period_frames];
-    let mut r = vec![0f64; period_frames];
+    // Session fade-in/out, plus fades around Roon's seek/skip silence.
+    let mut declick = Declicker::new(rate, declick_gaps);
+    let mut l = Vec::with_capacity(period_frames.max(declick.latency()));
+    let mut r = Vec::with_capacity(period_frames.max(declick.latency()));
 
-    // Fade: ~6 ms ramp in/out.
-    let ramp = (rate as usize * 6 / 1000).max(16);
-    let mut gain = 0.0f64;
-    let step = 1.0 / ramp as f64;
-    let mut fading_out = false;
-
-    loop {
-        if stop.load(Ordering::Relaxed) && !fading_out {
-            fading_out = true;
+    let result = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
         }
-        let frames = {
-            let res = match format {
-                CaptureFormat::S16le => pcm.io_i16()?.readi(&mut raw_i16),
-                CaptureFormat::S24le | CaptureFormat::S32le => pcm.io_i32()?.readi(&mut raw_i32),
-                CaptureFormat::FloatLe => pcm.io_f32()?.readi(&mut raw_f32),
-            };
-            match res {
-                Ok(n) => n,
-                Err(e) if e.errno() == libc::EPIPE => {
-                    metrics.cap_overruns.fetch_add(1, Ordering::Relaxed);
-                    if pcm.try_recover(e, true).is_err() {
-                        anyhow::bail!("capture overrun unrecoverable");
-                    }
-                    pcm.start().ok();
-                    continue;
-                }
-                Err(e) => {
-                    // Slave closed / params changed (pcm_notify) / device gone.
-                    anyhow::bail!("capture read: {e}");
-                }
+        let res = match format {
+            CaptureFormat::S16le => pcm.io_i16().and_then(|io| io.readi(&mut raw_i16)),
+            CaptureFormat::S24le | CaptureFormat::S32le => {
+                pcm.io_i32().and_then(|io| io.readi(&mut raw_i32))
             }
+            CaptureFormat::FloatLe => pcm.io_f32().and_then(|io| io.readi(&mut raw_f32)),
+        };
+        let frames = match res {
+            Ok(n) => n,
+            Err(e) if e.errno() == libc::EPIPE => {
+                metrics.cap_overruns.fetch_add(1, Ordering::Relaxed);
+                if pcm.try_recover(e, true).is_err() {
+                    break Err(anyhow::anyhow!("capture overrun unrecoverable"));
+                }
+                pcm.start().ok();
+                declick.splice();
+                continue;
+            }
+            // Slave closed / params changed (pcm_notify) / device gone.
+            Err(e) => break Err(anyhow::anyhow!("capture read: {e}")),
         };
         if frames == 0 {
             continue;
@@ -654,17 +685,11 @@ fn capture_thread(
             }
         }
 
-        // Fades.
-        for i in 0..frames {
-            if fading_out {
-                gain = (gain - step).max(0.0);
-            } else if gain < 1.0 {
-                gain = (gain + step).min(1.0);
-            }
-            if gain < 1.0 {
-                l[i] *= gain;
-                r[i] *= gain;
-            }
+        let gaps_before = declick.gaps();
+        declick.process(&mut l, &mut r);
+        let new_gaps = declick.gaps() - gaps_before;
+        if new_gaps > 0 {
+            metrics.stream_gaps.fetch_add(new_gaps, Ordering::Relaxed);
         }
 
         // Envelope point for the live waveform stream (one per period).
@@ -686,12 +711,15 @@ fn capture_thread(
 
         push_f64(&mut prod_l, &l, metrics);
         push_f64(&mut prod_r, &r, metrics);
+    };
 
-        if fading_out && gain <= 0.0 {
-            tracing::debug!("capture faded out");
-            return Ok(());
-        }
-    }
+    l.clear();
+    r.clear();
+    declick.drain(&mut l, &mut r);
+    push_f64(&mut prod_l, &l, metrics);
+    push_f64(&mut prod_r, &r, metrics);
+    tracing::debug!("capture faded out");
+    result
 }
 
 fn push_f64(p: &mut Producer<f64>, data: &[f64], metrics: &Metrics) {

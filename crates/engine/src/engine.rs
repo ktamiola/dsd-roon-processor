@@ -313,9 +313,11 @@ pub fn run() -> anyhow::Result<()> {
                         reason
                     ),
                 );
-                // Keep the idle silence format in sync with current settings.
+                // Keep the idle silence format in sync with current settings,
+                // in the last stream's rate family: a pause or a skip must
+                // not make the MA3 re-lock.
                 let st = shared.settings.lock().unwrap().clone();
-                let (r, dop) = dac_rate_for(&st, 0);
+                let (r, dop) = dac_rate_for(&st, fs_in);
                 let _ = out_tx.send(OutputMsg::Idle { dac_rate: r, dop });
             }
         } else if slave.active

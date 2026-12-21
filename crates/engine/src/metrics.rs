@@ -126,6 +126,9 @@ pub struct Metrics {
     pub limited: AtomicU64,
     /// PCM-mode samples clamped at digital full scale.
     pub pcm_clips: AtomicU64,
+    /// Digital-silence gaps in Roon's stream (seeks, skips, pauses) whose
+    /// edges the capture thread faded. Not a health counter.
+    pub stream_gaps: AtomicU64,
     /// Current rate-shift control value (100000 = nominal).
     pub rate_shift: AtomicI64,
     /// Queued audio (DAC buffer + output rings) in DAC frames.

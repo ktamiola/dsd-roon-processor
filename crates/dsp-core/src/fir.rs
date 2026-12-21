@@ -29,6 +29,9 @@ pub struct RationalResampler {
     /// AVX-512 grouped kernel (byte-identical); None = scalar reference.
     #[cfg(target_arch = "x86_64")]
     grouped: Option<crate::simd::fir512::GroupedResampler>,
+    /// AVX2 / NEON grouped kernel for the v3 and arm64 tiers (byte-identical).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    narrow: Option<crate::simd::narrow::GroupedNarrow>,
 }
 
 impl RationalResampler {
@@ -55,8 +58,10 @@ impl RationalResampler {
             group_delay_virtual: (proto.len() - 1) / 2,
             #[cfg(target_arch = "x86_64")]
             grouped: None,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            narrow: None,
         };
-        s.force_kernel(crate::simd::simd_enabled());
+        s.force_kernel(crate::simd::mode() != crate::simd::KernelMode::Scalar);
         // Prefill T-1 zeros as negative history so output starts immediately.
         s.base = -((taps_per_phase as i64) - 1);
         s.len = taps_per_phase - 1;
@@ -64,8 +69,9 @@ impl RationalResampler {
         s
     }
 
-    /// Test/bench support: force the SIMD kernel on or off (on only takes
-    /// effect on AVX-512 machines). Output is byte-identical either way.
+    /// Test/bench support: force the SIMD kernel on or off (`true` builds the
+    /// best kernel for the effective tier: AVX-512 on v4, AVX2 on v3, NEON on
+    /// aarch64). Output is byte-identical either way.
     #[doc(hidden)]
     pub fn force_kernel(&mut self, simd: bool) {
         #[cfg(target_arch = "x86_64")]
@@ -74,7 +80,22 @@ impl RationalResampler {
                 crate::simd::fir512::GroupedResampler::new(&self.phases_rev, self.l, self.m)
             });
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let narrow_fits = {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    self.grouped.is_none() && crate::simd::cpu::tier() >= crate::simd::cpu::Tier::X86V3
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    true
+                }
+            };
+            self.narrow = (simd && narrow_fits)
+                .then(|| crate::simd::narrow::GroupedNarrow::new(&self.phases_rev, self.l, self.m));
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = simd;
     }
 
@@ -130,6 +151,18 @@ impl RationalResampler {
             );
             return;
         }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(n) = self.narrow.as_ref() {
+            n.produce(
+                &self.phases_rev,
+                &self.hist[..self.len],
+                self.base,
+                self.written,
+                &mut self.next_out,
+                out,
+            );
+            return;
+        }
         produce_scalar(
             &self.phases_rev,
             &self.hist[..self.len],
@@ -146,10 +179,9 @@ impl RationalResampler {
 
 crate::simd::cpu_dispatch! {
     /// Portable output loop, compiled per CPU tier so `mul_add` stays one FMA
-    /// instruction (AMD Zen 1-3 and Intel via the v3 clone, ARM via the NEON
-    /// baseline). The grouped AVX-512 kernel takes over in `process` when it
-    /// was constructed; an AVX2 / NEON hand kernel would slot in here as an
-    /// `x86_v3 =>` / `neon =>` arm.
+    /// instruction. The grouped kernels take over in `process` when
+    /// constructed (AVX-512 on tier v4, AVX2/NEON via `simd::narrow` on v3
+    /// and aarch64); this is the tail/realign path and the v2 baseline.
     fn produce_scalar(
         phases_rev: &[Vec<f64>],
         hist: &[f64],

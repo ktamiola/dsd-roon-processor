@@ -103,17 +103,16 @@ the detected CPU selects:
 | tier | CPUs | what runs |
 |---|---|---|
 | v4 | AMD Zen 4/5, AVX-512 Intel (Ice Lake+, Sapphire Rapids) | the hand-written AVX-512 kernels and asm block (full speed, as measured above) |
-| v3 | AMD Zen 1-3, Intel 12th-gen+ and most x86 desktops | AVX2+FMA compiled paths (no hand kernels yet) |
+| v3 | AMD Zen 1-3, Intel 12th-gen+ and most x86 desktops | AVX2+FMA: hand-written 4-lane resampler/halfband kernels + FMA compiled paths (PCM mode ~105x realtime on a Zen 4 core) |
 | v2 | older x86-64 | baseline compiled code |
-| neon | arm64 (Pi 5, Ampere, Apple under Linux) | NEON/FMA baseline compiled code |
+| neon | arm64 (Pi 5, Ampere, Apple under Linux) | NEON 2-lane resampler/halfband kernels + NEON/FMA baseline code |
 
 `DSD_CPU_TIER=v4|v3|v2|neon` caps the tier for A/B runs the way
 `DSD_KERNELS` picks kernel modes. Every tier is byte-identical (enforced by
-`cargo test -p dsp-core --test cpu_dispatch`); the tiers differ only in
-speed. arm64 passes the full test suite (natively on Apple Silicon and under
-QEMU in CI) but realtime speed has not been measured on real ARM boards yet,
-and the v3/neon tiers still run compiled code — hand-written AVX2/NEON
-kernels are the planned follow-up and slot into the same macro.
+`cargo test -p dsp-core --test cpu_dispatch` and `--test narrow_bitexact`);
+the tiers differ only in speed. arm64 passes the full test suite (natively
+on Apple Silicon and under QEMU in CI) but realtime speed has not been
+measured on real ARM boards yet; `bench/REPORT.md` has the per-tier matrix.
 
 The package layout differs from the hand deploy: binaries and the bundled
 Node.js live in `/opt/dsd-engine/`, modulator tables in

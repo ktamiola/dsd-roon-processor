@@ -214,6 +214,38 @@ Readings, and the decisions taken:
   what such machines actually run.
 - arm64 runs the NEON baseline tier; the full dsp-core suite passes on
   Apple Silicon and under QEMU in CI, but no realtime speed has been
-  measured on real ARM boards yet. Hand-written AVX2 and NEON kernels for
-  the stage-1 resampler and halfbands are the follow-up; they slot into the
-  macro as `x86_v3 =>` / `neon =>` arms.
+  measured on real ARM boards yet.
+
+## AVX2 / NEON kernels (0.5.0-beta.2)
+
+The narrow kernels (`simd/narrow.rs`) port the AVX-512 grouped resampler and
+halfband octet kernels to 4 lanes (AVX2+FMA, tier v3) and 2 lanes (NEON,
+aarch64): same output-grouped construction, so they stay byte-identical to
+the scalar reference (verified by `tests/narrow_bitexact.rs` on NEON
+natively and on AVX2 under a forced v3 tier, plus the cross-tier identity
+test). Tier v3 re-measured on the Zen 4 server (`v3k-auto/` vs
+`v2m-tier3-auto/`), engine processing speed:
+
+| config | v3 compiled only | v3 + AVX2 kernels | stage-1 front |
+|---|---|---|---|
+| pcm-44k-apomp (default) | 13.6x | 104.9x | 13.6x -> 104.9x |
+| pcm-44k-apomp-rcfir | 13.4x | 96.8x | 13.4x -> 96.8x |
+| pcm-96k-apomp | 12.5x | 145.9x | 12.5x -> 145.9x |
+| dsd64-44k-sinc-crfb7 | 5.0x | 41.6x | 5.0x -> 44.2x |
+| dsd128-44k-sinc-crfb7 | 5.0x | 21.3x | 5.0x -> 44.2x |
+| dsd128-352k8-sinc-crfb7 | 15.2x | 21.3x | 20.9x -> 197.1x |
+| dsd128-44k-sinc-trellis7-m4/m16 | 1.4x / 0.6x | unchanged | modulator-bound (needs v4) |
+
+An AVX2 Intel desktop now runs the default PCM mode at ~100x realtime
+instead of 13.6x; DSD128 output lands at 21x (bottleneck back on the
+modulator, as on tier v4). Byte-identical on all configs.
+
+NEON, measured on an Apple M2 Max (informational — not the target
+hardware): PCM 44.1k 64.3x, PCM 96k 59.6x, DSD128 sinc front 26.8x /
+stage2 115x / modulator 32x. The kernels are performance-neutral there
+(scalar measures the same: the M2's very deep out-of-order window already
+overlaps consecutive outputs' FMA chains); they are kept enabled because
+the ARM targets that matter (Cortex-A76-class: Pi 5, small reorder window,
+4-cycle FMA) cannot do that trick, and the kernels' four independent
+chains are exactly what those cores need. No real ARM board has been
+measured yet; `DSD_KERNELS=scalar` is the rollback on ARM.

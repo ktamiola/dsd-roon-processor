@@ -20,6 +20,9 @@ pub struct HalfbandStage {
     /// Use the byte-identical AVX-512 octet kernel.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     simd: bool,
+    /// Use the byte-identical AVX2 / NEON kernel (v3 and arm64 tiers).
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+    narrow: bool,
 }
 
 impl HalfbandStage {
@@ -41,16 +44,32 @@ impl HalfbandStage {
             len: 0,
             consumed: 0,
             simd: crate::simd::simd_enabled(),
+            narrow: crate::simd::narrow_enabled(),
         };
         // Prefill t0-1 zeros so processing can start immediately.
         s.len = t0 - 1;
         s
     }
 
-    /// Test/bench support: force the SIMD kernel on or off (byte-identical).
+    /// Test/bench support: force the SIMD kernel on or off (`true` picks the
+    /// effective tier's kernel; byte-identical either way).
     #[doc(hidden)]
     pub fn force_kernel(&mut self, simd: bool) {
         self.simd = simd && crate::simd::have_avx512();
+        self.narrow = simd && !self.simd && {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::simd::cpu::tier() >= crate::simd::cpu::Tier::X86V3
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                true
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                false
+            }
+        };
     }
 
     pub fn taps_dense(&self) -> usize {
@@ -98,6 +117,19 @@ impl HalfbandStage {
                 m += octets;
             }
         }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if self.narrow {
+            m += unsafe {
+                crate::simd::narrow::hb_narrow(
+                    &self.e0_rev,
+                    &self.hist[..self.len],
+                    m,
+                    self.len - m,
+                    self.center_delay,
+                    out,
+                )
+            };
+        }
         hb_scalar(&self.e0_rev, &self.hist[..self.len], m, self.len, self.center_delay, out);
         self.consumed += input.len();
     }
@@ -105,9 +137,9 @@ impl HalfbandStage {
 
 crate::simd::cpu_dispatch! {
     /// Portable halfband outputs for inputs `from..to`, compiled per CPU tier
-    /// (FMA on x86 v3/v4, NEON baseline on ARM). The AVX-512 octet kernel
-    /// handles whole octets first; an AVX2 / NEON kernel would slot in here
-    /// as an `x86_v3 =>` / `neon =>` arm.
+    /// (FMA on x86 v3/v4, NEON baseline on ARM). The vector kernels handle
+    /// whole octets/quads/pairs first (AVX-512 on v4, AVX2/NEON via
+    /// `simd::narrow` on v3 and aarch64); this is the tail path.
     fn hb_scalar(
         e0_rev: &[f64],
         hist: &[f64],

@@ -22,6 +22,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 pub mod cpu;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod narrow;
+
 #[cfg(target_arch = "x86_64")]
 pub mod dsd512;
 #[cfg(target_arch = "x86_64")]
@@ -206,6 +209,28 @@ pub fn have_avx512_vbmi() -> bool {
 /// SIMD kernels allowed at all (mode is exact/auto and the CPU qualifies).
 pub fn simd_enabled() -> bool {
     mode() != KernelMode::Scalar && have_avx512()
+}
+
+/// Narrow (AVX2 4-lane / NEON 2-lane) kernels allowed: non-scalar mode on an
+/// x86-64 machine at exactly tier v3 (tier v4 runs the AVX-512 kernels), or
+/// on aarch64, where NEON is the baseline. Byte-identical like the AVX-512
+/// kernels (lanes run whole outputs in the scalar op order).
+pub fn narrow_enabled() -> bool {
+    if mode() == KernelMode::Scalar {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        cpu::tier() == cpu::Tier::X86V3
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
 }
 
 /// SNR-gated algorithm changes allowed (auto mode only; CPU-independent).

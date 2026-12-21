@@ -31,7 +31,7 @@ rsync -a --delete \
 echo "=== build on the server (znver4)"
 ssh "$HOST" "source ~/.cargo/env && cd $REMOTE_DIR && \
   RUSTFLAGS='-C target-cpu=znver4' cargo build --release -p engine -p dsd-tool && \
-  RUSTFLAGS='-C target-cpu=znver4' cargo test --release -p dsp-core 2>&1 | tail -3"
+  RUSTFLAGS='-C target-cpu=znver4' cargo test --release -p dsp-core -p engine 2>&1 | tail -3"
 
 echo "=== node tests on the server"
 ssh "$HOST" "cd $REMOTE_DIR/roon-extension && \
@@ -41,7 +41,7 @@ echo "=== install"
 ssh "$HOST" "cd $REMOTE_DIR && sudo -n env FORCE=$FORCE bash -s" <<'INSTALL'
 set -euo pipefail
 install -d /opt/dsd-engine/bin /etc/dsd-engine/modulators /etc/dsd-engine/filters
-install -m755 target/release/dsd-engine target/release/dsd-tool deploy/soak.py /opt/dsd-engine/bin/
+install -m755 target/release/dsd-engine target/release/dsd-tool deploy/soak.py deploy/ktimers-prio.sh /opt/dsd-engine/bin/
 install -m644 modulators/*.toml /etc/dsd-engine/modulators/
 # Never overwrite an existing config.
 if [ ! -f /etc/dsd-engine/engine.toml ]; then

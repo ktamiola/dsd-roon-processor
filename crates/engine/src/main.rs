@@ -4,6 +4,8 @@
 // The status JSON literal in control.rs is large.
 #![recursion_limit = "256"]
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod clock;
 #[cfg(target_os = "linux")]
 mod config;
 #[cfg(target_os = "linux")]

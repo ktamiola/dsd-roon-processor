@@ -3,6 +3,7 @@
 //! rings. The output thread lives across sessions so the DAC never closes and
 //! the DoP marker phase stays continuous.
 
+use crate::clock::{self, ClockTrim};
 use crate::config::Config;
 use crate::loopback::{CaptureFormat, LoopbackCtl};
 use crate::metrics::{BusyMeter, Metrics};
@@ -66,7 +67,6 @@ struct Dac {
     pcm: PCM,
     rate: u32,
     period: usize,
-    buffer: usize,
 }
 
 fn open_dac(cfg: &Config, rate: u32) -> anyhow::Result<Dac> {
@@ -91,12 +91,7 @@ fn open_dac(cfg: &Config, rate: u32) -> anyhow::Result<Dac> {
         pcm.sw_params(&swp)?;
     }
     tracing::info!("DAC open: {rate} Hz S32_LE, period {period}, buffer {buffer}");
-    Ok(Dac {
-        pcm,
-        rate,
-        period,
-        buffer,
-    })
+    Ok(Dac { pcm, rate, period })
 }
 
 /// Silence the DAC plays after it (re)opens before a stream may start: the
@@ -114,52 +109,22 @@ fn close_dac(dac: &mut Option<Dac>) {
     }
 }
 
-struct ClockPi {
-    integ: f64,
-    last_write: Instant,
-    current: i64,
+/// snd-aloop stretches the cable's period by rate_shift/100000, so values
+/// above 100000 slow the cable and values below speed it up.
+fn set_rate_shift(ctl: Option<&LoopbackCtl>, metrics: &Metrics, shift: i64) {
+    let Some(ctl) = ctl else { return };
+    match ctl.set_rate_shift(shift) {
+        Ok(()) => metrics.rate_shift.store(shift, Ordering::Relaxed),
+        Err(e) => tracing::warn!("rate shift write: {e}"),
+    }
 }
 
-impl ClockPi {
-    fn new() -> Self {
-        Self {
-            integ: 0.0,
-            last_write: Instant::now(),
-            current: 100_000,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.integ = 0.0;
-    }
-
-    /// err_frames > 0 means more audio queued than the target (the loopback
-    /// clock runs fast relative to the DAC) -> slow the cable down.
-    /// snd-aloop stretches the cable's period by rate_shift/100000, so values
-    /// above 100000 slow the cable and values below speed it up.
-    fn update(
-        &mut self,
-        cfg: &Config,
-        ctl: Option<&LoopbackCtl>,
-        err_frames: f64,
-        dt_s: f64,
-        metrics: &Metrics,
-    ) {
-        let Some(ctl) = ctl else { return };
-        self.integ = (self.integ + cfg.clock.ki * err_frames * dt_s)
-            .clamp(-(cfg.clock.max_shift as f64), cfg.clock.max_shift as f64);
-        let adj = cfg.clock.kp * err_frames + self.integ;
-        let target = 100_000 + (adj.clamp(-(cfg.clock.max_shift as f64), cfg.clock.max_shift as f64)) as i64;
-        if target != self.current && self.last_write.elapsed().as_millis() >= 200 {
-            if let Err(e) = ctl.set_rate_shift(target) {
-                tracing::warn!("rate shift write: {e}");
-            } else {
-                self.current = target;
-                metrics.rate_shift.store(target, Ordering::Relaxed);
-            }
-            self.last_write = Instant::now();
-        }
-    }
+/// Moves whenever audio was lost or silence inserted, i.e. the queue jumped.
+fn dropouts(m: &Metrics) -> u64 {
+    m.out_xruns.load(Ordering::Relaxed)
+        + m.cap_overruns.load(Ordering::Relaxed)
+        + m.ring_underruns.load(Ordering::Relaxed)
+        + m.drops.load(Ordering::Relaxed)
 }
 
 fn output_main(
@@ -185,7 +150,14 @@ fn output_main(
             None
         }
     };
-    let mut pi = ClockPi::new();
+    let mut trim = ClockTrim::new(
+        cfg.clock.time_constant_s,
+        cfg.clock.max_ppm,
+        Duration::from_millis(cfg.clock.update_ms),
+    );
+    // The control outlives the process: drop a trim left by a previous run.
+    set_rate_shift(ctl.as_ref(), &metrics, clock::NOMINAL);
+    let mut last_dropouts = dropouts(&metrics);
 
     let mut dac: Option<Dac> = None;
     let mut idle_rate = initial_rate;
@@ -200,7 +172,6 @@ fn output_main(
     // Silence still owed to the DAC since it (re)opened; no stream starts
     // before it has been played.
     let mut resync_left = 0usize;
-    let mut last_iter = Instant::now();
     // DAC idle-release state (keep_dac_open = false).
     let mut idle_since = Instant::now();
     let mut released = false;
@@ -239,7 +210,7 @@ fn output_main(
                 if dac.as_ref().is_some_and(|d| d.rate != spec.dac_rate) {
                     close_dac(&mut dac); // reopened below
                 }
-                pi.reset();
+                set_rate_shift(ctl.as_ref(), &metrics, trim.start(spec.dac_rate));
                 prefilling = true;
                 active = Some(spec);
             } else if idle_dirty {
@@ -332,30 +303,33 @@ fn output_main(
                 metrics.ring_underruns.fetch_add(1, Ordering::Relaxed);
             }
 
-            // Clock PI: queued audio = rings + DAC fill vs target.
+            // Clock trim: queued audio = rings + DAC fill.
             let dac_delay = d.pcm.delay().unwrap_or(0).max(0) as f64;
-            let target =
-                spec.prefill_frames as f64 + (d.buffer / 2) as f64;
             let queued = avail_frames as f64 + dac_delay;
             metrics
                 .queued_frames
                 .store(queued as i64, Ordering::Relaxed);
-            let dt = last_iter.elapsed().as_secs_f64();
             if !prefilling && !ended {
-                pi.update(&cfg, ctl.as_ref(), queued - target, dt, &metrics);
+                let now_dropouts = dropouts(&metrics);
+                if now_dropouts != last_dropouts {
+                    last_dropouts = now_dropouts;
+                    trim.rebase();
+                }
+                let queued_ms = queued * 1000.0 / d.rate as f64;
+                if let Some(shift) = trim.sample(queued_ms, Instant::now()) {
+                    set_rate_shift(ctl.as_ref(), &metrics, shift);
+                }
             }
         }
-        last_iter = Instant::now();
 
         if session_over {
-            tracing::info!("output: stream ended");
-            active = None;
+            let rate = active.take().map_or(0, |s| s.dac_rate);
+            set_rate_shift(ctl.as_ref(), &metrics, trim.stop());
+            tracing::info!(
+                "output: stream ended (clock trim {:+.0} ppm)",
+                trim.learned_ppm(rate)
+            );
             idle_since = Instant::now();
-            if let Some(c) = &ctl {
-                let _ = c.set_rate_shift(100_000);
-                metrics.rate_shift.store(100_000, Ordering::Relaxed);
-            }
-            pi.reset();
         }
 
         if !wrote_stream {
@@ -393,8 +367,10 @@ fn output_main(
         }
         if need_reopen {
             dac = None;
+            trim.rebase();
         }
     }
+    set_rate_shift(ctl.as_ref(), &metrics, clock::NOMINAL);
     tracing::info!("output thread exiting");
 }
 

@@ -28,10 +28,10 @@ dir = "/etc/dsd-engine/filters"
 dither_bits = 24
 
 [clock]
-kp = 0.002
-ki = 0.01
-max_shift = 500          # in 1/100000 units (= +-5000 ppm ceiling)
-target_extra_ms = 60.0
+# Loopback clock trim, in single 10 ppm steps (Roon follows this clock).
+time_constant_s = 300.0  # settling time of the trim
+max_ppm = 300.0          # trim range (MA3 vs system clock is ~20 ppm)
+update_ms = 2000         # queued audio averaged over this per update
 
 [alsa]
 out_period_frames = 2048

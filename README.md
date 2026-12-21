@@ -208,6 +208,46 @@ mode), the DAC plays out its buffer before it closes, so the MA3's USB stream
 never stops mid-waveform, and after reopening it gets 100 ms of silence to
 re-lock before the music starts.
 
+## Loopback timers on Roon's core
+
+Roon writes the loopback in 20 ms periods with a 40 ms buffer, and snd-aloop
+wakes it with a kernel timer on the core that started the stream, Roon's
+core 0. Under `threadirqs` that timer runs in `ktimers/0` at SCHED_FIFO 1,
+below all of Roon's real-time threads (FIFO 50-80) on that core. While Roon
+loads an album or the next track, the timer stops firing; the cable keeps
+copying Roon's stale buffer until the underrun is noticed, then zeros while
+RAAT recovers. That is heard as chops and cracks after an album switch, and
+Roon's clock-sync log shows it as ~40 ms jumps of the loopback clock: on
+2026-12-21 in 36 of the 43 sync windows holding a gapless track change,
+against 11 of 345 other windows; the MA-3 played directly showed none in
+8 h. With a RAAT-like player (aplay on core 0, FIFO 50,
+2 x 882 frames), a FIFO 40 busy loop on core 0, below the player, caused
+underruns in 9 of 12 bursts of 30-120 ms; with `ktimers/0` above it, none.
+The engine unit raises `ktimers/0` and `ktimers/1` (our capture end) to
+FIFO 85, above Roon, on every start (`deploy/ktimers-prio.sh`).
+
+## Clock sync
+
+Roon plays into the loopback on the system clock while the MA3 consumes at
+its own crystal rate (about 18 ppm slower here), so the engine trims the
+cable's rate through snd-aloop's "PCM Rate Shift", whose resolution is
+10 ppm. Roon takes the loopback as its clock master and syncs to it every
+30 s, so the trim moves the way a crystal drifts (`crates/engine/src/clock.rs`):
+the queued audio is averaged over 2 s, a critically damped loop settles in
+about 5 min, and the trim moves one 10 ppm step at a time, a few times an
+hour, between the two steps around the offset. Each stream starts from the
+offset learned for its MA3 clock family (44.1 / 48 kHz) and holds the buffer
+it starts with, about 80 ms more after a DAC rate change, instead of
+trimming it away; a dropout re-bases that level the same way.
+
+The PI it replaces rang: on a silent 3-minute 44.1 kHz test it swept the
+trim over -3060..+3150 ppm and rewrote it about 200 times a minute; after
+album switches Roon measured its clock master 1468 and 5682 ppm off over the
+first 30 s, and in steady play the 30 s readings wandered with a 94 ppm
+standard deviation (0.4 ppm for the MA-3 played directly). On the same test
+the trim now stays within 0..+10 ppm with one step; after a DAC rate change
+to 384 kHz the buffer held at 185 ms with one step in 150 s.
+
 ## Performance and stability reporting
 
 - The **Performance** section in the settings page shows the live
@@ -262,8 +302,8 @@ re-lock before the music starts.
 
 ## Server layout
 
-- `/opt/dsd-engine/bin/{dsd-engine,dsd-tool,soak.py}`
-- `/etc/dsd-engine/engine.toml` - config (devices, cores, clock PI, ALSA)
+- `/opt/dsd-engine/bin/{dsd-engine,dsd-tool,soak.py,ktimers-prio.sh}`
+- `/etc/dsd-engine/engine.toml` - config (devices, cores, clock trim, ALSA)
 - `/etc/dsd-engine/modulators/*.toml` - NTF coefficient files
 - `/etc/dsd-engine/filters/<profile>/` - room correction profiles
   (`.trash/` holds deleted/replaced ones; `.staging-*` is the importer)

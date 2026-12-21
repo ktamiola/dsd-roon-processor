@@ -13,6 +13,11 @@ Environment=RUST_LOG=info
 # The engine runs on cores 1-5; Roon is pinned to core 0 by its own unit.
 CPUAffinity=1-5
 
+# The loopback's timers (Roon's end on core 0, ours on the io core 1) must
+# outrank Roon's real-time threads (FIFO 80), or Roon underruns the loopback
+# while it loads albums and tracks. Runs as root ("+").
+ExecStartPre=+/opt/dsd-engine/bin/ktimers-prio.sh 85 0 1
+
 # Realtime budget for the audio threads (per-thread priorities are set by the
 # engine itself: capture 72, output 74, workers 25, modulators 30).
 LimitRTPRIO=90

@@ -142,26 +142,25 @@ impl Default for Pcm {
     }
 }
 
+/// Loopback clock trim (see clock.rs). Keys of the earlier PI (kp, ki,
+/// max_shift, target_extra_ms) are ignored.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Clock {
-    /// Proportional gain: rate-shift units per frame of fill error.
-    pub kp: f64,
-    /// Integral gain per second.
-    pub ki: f64,
-    /// Clamp for the rate shift, in units of 1/100000.
-    pub max_shift: i32,
-    /// Target queued audio beyond the DAC buffer midpoint, ms.
-    pub target_extra_ms: f64,
+    /// Settling time of the trim (critically damped), seconds.
+    pub time_constant_s: f64,
+    /// Trim range, ppm.
+    pub max_ppm: f64,
+    /// Period over which the queued audio is averaged per trim update, ms.
+    pub update_ms: u64,
 }
 
 impl Default for Clock {
     fn default() -> Self {
         Self {
-            kp: 0.002,
-            ki: 0.01,
-            max_shift: 500,
-            target_extra_ms: 60.0,
+            time_constant_s: 300.0,
+            max_ppm: 300.0,
+            update_ms: 2000,
         }
     }
 }

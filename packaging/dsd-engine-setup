@@ -160,8 +160,16 @@ say ""
 
 # --------------------------------------------------------- write the config
 say "=== $CONF"
+# Root reads and writes here, so the service account must not control the
+# paths (installs from older versions are normalized to root ownership).
+if [ -L /etc/dsd-engine ] || [ -L "$CONF" ]; then
+    say "ERROR: /etc/dsd-engine or $CONF is a symlink; refusing to touch it."
+    exit 1
+fi
+chown root:audio /etc/dsd-engine 2>/dev/null || true
+chmod 0755 /etc/dsd-engine 2>/dev/null || true
 DEVICE="$DEVICE" DAC_NAME="$DAC_NAME" PCM_RATE="$PCM_RATE" CONF="$CONF" python3 - <<'PYEOF'
-import os, re
+import json, os, re, tempfile
 
 conf = os.environ["CONF"]
 sets = {
@@ -169,6 +177,9 @@ sets = {
     "dac_name": os.environ["DAC_NAME"],
     "pcm_rate": os.environ["PCM_RATE"],
 }
+# json.dumps escapes quotes/backslashes the way TOML basic strings expect,
+# so a USB card name cannot break the config syntax.
+quoted = {k: json.dumps(v) for k, v in sets.items()}
 with open(conf) as f:
     lines = f.readlines()
 
@@ -180,7 +191,7 @@ for i, line in enumerate(lines):
     key = m.group(2)
     comment = line.split("#", 1)
     tail = ("  #" + comment[1].rstrip("\n")) if len(comment) > 1 else ""
-    lines[i] = f'{m.group(1)}{key}{m.group(3)}= "{sets[key]}"{tail}\n'
+    lines[i] = f'{m.group(1)}{key}{m.group(3)}= {quoted[key]}{tail}\n'
     done.add(key)
 
 # Configs from before these keys existed: add them to their sections.
@@ -192,16 +203,18 @@ def insert_after(prefix, text):
     return False
 
 if "dac_name" not in done:
-    insert_after("playback", f'dac_name     = "{sets["dac_name"]}"\n')
+    insert_after("playback", f'dac_name     = {quoted["dac_name"]}\n')
 if "pcm_rate" not in done:
-    insert_after("pcm_headroom_db", f'pcm_rate = "{sets["pcm_rate"]}"\n')
+    insert_after("pcm_headroom_db", f'pcm_rate = {quoted["pcm_rate"]}\n')
 
-with open(conf + ".tmp", "w") as f:
+fd, tmp = tempfile.mkstemp(prefix="engine.toml.", dir=os.path.dirname(conf))
+with os.fdopen(fd, "w") as f:
     f.writelines(lines)
-os.replace(conf + ".tmp", conf)
-print(f'playback = "{sets["playback"]}", dac_name = "{sets["dac_name"]}", pcm_rate = "{sets["pcm_rate"]}"')
+os.replace(tmp, conf)
+print(f'playback = {quoted["playback"]}, dac_name = {quoted["dac_name"]}, pcm_rate = {quoted["pcm_rate"]}')
 PYEOF
-chown dsdengine:audio "$CONF" 2>/dev/null || true
+chown root:audio "$CONF"
+chmod 0640 "$CONF"
 
 # ------------------------------------------------------------- DAC udev rule
 CARD_ID="${DEVICE#hw:CARD=}"; CARD_ID="${CARD_ID%%,*}"

@@ -19,7 +19,16 @@ fi
 adduser --quiet dsdengine audio >/dev/null 2>&1 || true
 
 # -------------------------------------------------------------- directories
-install -d -o dsdengine -g audio -m 0755 /etc/dsd-engine /etc/dsd-engine/filters
+# /etc/dsd-engine and engine.toml are root-owned: root (setup, upgrades)
+# reads and writes here, so the service account must not control the paths.
+# The service account owns only what it writes: filters/, its state dir and
+# the inbox. Upgrades from <= 0.5.0~beta.1 migrate the old ownership.
+if [ -L /etc/dsd-engine ] || [ -L /etc/dsd-engine/engine.toml ]; then
+    echo "dsd-engine: ERROR: /etc/dsd-engine or engine.toml is a symlink; refusing to touch it." >&2
+    exit 1
+fi
+install -d -o root -g audio -m 0755 /etc/dsd-engine
+install -d -o dsdengine -g audio -m 0755 /etc/dsd-engine/filters
 install -d -o dsdengine -g audio -m 0755 /var/lib/dsd-engine /var/lib/dsd-engine/extension
 install -d -o dsdengine -g audio -m 2775 /srv/dsd-engine /srv/dsd-engine/inbox /srv/dsd-engine/inbox/Imported
 
@@ -35,17 +44,20 @@ worker_cores = [2, 3]
 sdm_cores = [4, 5]
 rt = true"
     fi
+    tmp="$(mktemp /etc/dsd-engine/engine.toml.XXXXXX)"
     awk -v threads="$threads" '
         /@THREADS@/ { print threads; next }
         { gsub(/@PLAYBACK@/, "hw:CARD=DAC,DEV=0 (run dsd-engine-setup)");
           gsub(/@DAC_NAME@/, "");
           gsub(/@PCM_RATE@/, "x8");
           print }
-    ' /opt/dsd-engine/share/engine.toml.in > /etc/dsd-engine/engine.toml.tmp
-    mv /etc/dsd-engine/engine.toml.tmp /etc/dsd-engine/engine.toml
-    chown dsdengine:audio /etc/dsd-engine/engine.toml
+    ' /opt/dsd-engine/share/engine.toml.in > "$tmp"
+    mv "$tmp" /etc/dsd-engine/engine.toml
     echo "dsd-engine: wrote /etc/dsd-engine/engine.toml (run 'sudo dsd-engine-setup' to pick the DAC)"
 fi
+# Root-owned, group-readable (the engine reads it through the audio group).
+chown root:audio /etc/dsd-engine/engine.toml
+chmod 0640 /etc/dsd-engine/engine.toml
 
 # -------------------------------------------------------------- snd-aloop
 if ! modprobe snd-aloop 2>/dev/null; then

@@ -155,7 +155,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "dsd-tool"
-version = "0.5.0-beta.1"
+version = "0.5.0-beta.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "dsp-core"
-version = "0.5.0-beta.1"
+version = "0.5.0-beta.2"
 dependencies = [
  "anyhow",
  "hound",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "0.5.0-beta.1"
+version = "0.5.0-beta.2"
 dependencies = [
  "alsa",
  "anyhow",

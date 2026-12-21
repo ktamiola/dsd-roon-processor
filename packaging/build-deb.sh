@@ -15,6 +15,9 @@
 # Env: DSD_ENGINE_BUILD stamps the engine version with a git sha when the
 # tree has no .git (build-on-server.sh passes it).
 set -euo pipefail
+# Failures inside $(...) must abort the build too (bash drops set -e in
+# command substitution otherwise — the Node checksum gate relies on this).
+shopt -s inherit_errexit
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
@@ -146,7 +149,13 @@ fetch_node() { # fetch_node <node-arch> <sha256> -> unpacked dir path (stdout)
     if [ ! -f "$tar" ] || ! echo "$sha  $tar" | sha256sum -c --quiet - 2>/dev/null; then
         echo "downloading node v$NODE_VERSION ($narch)..." >&2
         curl -fsSL -o "$tar" "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-$narch.tar.xz"
-        echo "$sha  $tar" | sha256sum -c --quiet -
+    fi
+    # The checksum gates every extraction; a mismatch aborts the build
+    # (inherit_errexit carries the failure out of the $(...) call site).
+    if ! echo "$sha  $tar" | sha256sum -c --quiet -; then
+        echo "ERROR: node tarball checksum mismatch: $tar" >&2
+        rm -f "$tar"
+        return 1
     fi
     if [ ! -x "$dir/bin/node" ]; then
         rm -rf "$dir"

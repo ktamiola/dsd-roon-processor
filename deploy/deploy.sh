@@ -49,7 +49,11 @@ ssh "$HOST" "cd $REMOTE_DIR/roon-extension && \
 echo "=== install"
 ssh "$HOST" "cd $REMOTE_DIR && sudo -n env FORCE=$FORCE bash -s" <<'INSTALL'
 set -euo pipefail
-install -d /opt/dsd-engine/bin /etc/dsd-engine/modulators /etc/dsd-engine/filters
+# /etc/dsd-engine and engine.toml stay root-owned (root writes here); the
+# service account owns only filters/, which the importer writes.
+install -d -o root -g audio -m 0755 /etc/dsd-engine
+install -d /opt/dsd-engine/bin /etc/dsd-engine/modulators
+install -d -o dsdengine -g audio -m 0755 /etc/dsd-engine/filters
 install -m755 target/release/dsd-engine target/release/dsd-tool deploy/soak.py deploy/ktimers-prio.sh /opt/dsd-engine/bin/
 install -m644 modulators/*.toml /etc/dsd-engine/modulators/
 # Never overwrite an existing config.
@@ -58,7 +62,9 @@ if [ ! -f /etc/dsd-engine/engine.toml ]; then
 fi
 install -m644 deploy/dsd-engine.service /etc/systemd/system/dsd-engine.service
 install -m644 deploy/roon-extension-dsd-engine.service /etc/systemd/system/roon-extension-dsd-engine.service
-chown -R dsdengine:audio /etc/dsd-engine
+chown root:audio /etc/dsd-engine/engine.toml
+chmod 0640 /etc/dsd-engine/engine.toml
+chown -R dsdengine:audio /etc/dsd-engine/filters
 
 # Extension app: keep config.json (pairing token) and node_modules.
 install -d /opt/roon-extension-dsd-engine/app/lib/formats

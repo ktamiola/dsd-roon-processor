@@ -30,7 +30,7 @@ LimitMEMLOCK=infinity
 LimitNICE=-20
 
 RuntimeDirectory=dsd-engine
-RuntimeDirectoryMode=0775
+RuntimeDirectoryMode=0755
 StateDirectory=dsd-engine
 
 OOMScoreAdjust=-800

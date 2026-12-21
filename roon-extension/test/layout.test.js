@@ -175,6 +175,13 @@ test("layout: performance + stability present, engine down handled", () => {
     assert.ok(labelsOf(down).some((t) => /Engine error/.test(t)));
 });
 
+test("layout: the engine's exact build heads the page", () => {
+    const l = buildLayout(ctx({ mode: "pcm" }, { version: "0.3.3+2e8482d-dirty" }));
+    assert.equal(l.layout[1].title, "Engine 0.3.3+2e8482d-dirty · extension 1.1.0");
+    const down = buildLayout({ ...ctx({ mode: "pcm" }), status: null, engineError: "connect ENOENT" });
+    assert.equal(down.layout[1].title, "Extension 1.1.0");
+});
+
 test("layout: kernels locked by env shows label instead of dropdown", () => {
     const l = buildLayout(ctx({ mode: "pcm" }, { kernels: { mode: "exact", source: "env", avx512: true } }));
     assert.ok(!settingsOf(l).includes("kernels"));

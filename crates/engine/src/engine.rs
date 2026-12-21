@@ -120,6 +120,15 @@ impl CounterWatch {
     }
 }
 
+/// The exact build: the package version plus the git commit deploy.sh built
+/// from, "-dirty" when the tree had uncommitted changes ("0.3.3+2e8482d").
+pub fn version() -> String {
+    match option_env!("DSD_ENGINE_BUILD") {
+        Some(build) if !build.is_empty() => format!("{}+{build}", env!("CARGO_PKG_VERSION")),
+        _ => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
 pub fn run() -> anyhow::Result<()> {
     // --config <path>
     let mut config_path = std::path::PathBuf::from("/etc/dsd-engine/engine.toml");
@@ -130,7 +139,7 @@ pub fn run() -> anyhow::Result<()> {
                 config_path = args.next().map(Into::into).unwrap_or(config_path);
             }
             "--version" => {
-                println!("dsd-engine {}", env!("CARGO_PKG_VERSION"));
+                println!("dsd-engine {}", version());
                 return Ok(());
             }
             other => anyhow::bail!("unknown argument {other}"),
@@ -149,7 +158,7 @@ pub fn run() -> anyhow::Result<()> {
     let settings = config::load_state(&cfg)?;
     tracing::info!(
         "dsd-engine {} starting: mode {}, filter {}, modulator {}, rc {}",
-        env!("CARGO_PKG_VERSION"),
+        version(),
         settings.mode.id(),
         settings.filter.id(),
         settings.modulator,
@@ -196,7 +205,7 @@ pub fn run() -> anyhow::Result<()> {
         "engine",
         format!(
             "dsd-engine {} started ({} mode, {} filter, kernels {} from {})",
-            env!("CARGO_PKG_VERSION"),
+            version(),
             settings.mode.id(),
             settings.filter.id(),
             kern,

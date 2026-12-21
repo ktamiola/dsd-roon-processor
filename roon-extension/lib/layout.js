@@ -114,6 +114,7 @@ function buildLayout(ctx) {
     const kernelsLocked = st?.kernels?.source === "env";
 
     layout.push(label(nowLine(st, stats)));
+    layout.push(label(st ? `Engine ${st.version} · extension ${version}` : `Extension ${version}`));
     if (engineError) layout.push(label(`Engine error: ${engineError}`));
     if (saveError) layout.push(label(`Could not save: ${saveError}`));
 
@@ -308,7 +309,7 @@ function buildLayout(ctx) {
     }
     adv.push(
         label(
-            `Engine ${st?.version || "?"} · extension ${version} · AVX-512 ${st?.kernels?.avx512 ? "yes" : "no"} · cores io ${st?.cores?.io ?? "?"}, workers ${(st?.cores?.workers || []).join("+")}, modulators ${(st?.cores?.sdm || []).join("+")}`
+            `AVX-512 ${st?.kernels?.avx512 ? "yes" : "no"} · cores io ${st?.cores?.io ?? "?"}, workers ${(st?.cores?.workers || []).join("+")}, modulators ${(st?.cores?.sdm || []).join("+")}`
         )
     );
     layout.push(group("Advanced", adv, true));

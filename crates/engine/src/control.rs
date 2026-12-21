@@ -281,7 +281,7 @@ fn status(shared: &Arc<Shared>) -> Value {
     let (kern_mode, kern_source) = effective_kernels(&st);
     let started_at = m.started_at.load(Ordering::Relaxed);
     json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::engine::version(),
         "state": state.name(),
         "fs_in": fs_in,
         "out_rate": out_rate,

@@ -508,5 +508,35 @@ startDashboard({
     log,
 });
 
-roon.start_discovery();
+// ------------------------------------------------- registration with Roon
+
+// Roon's extension list shows display_version, read only when the extension
+// registers (on every connection to the Core): register once the engine's
+// exact build is known, and again whenever it changes.
+let engineVersion = null;
+let discovering = false;
+
+function displayVersion() {
+    return engineVersion ? `${version} · engine ${engineVersion}` : version;
+}
+
+function startDiscovery() {
+    if (discovering) return;
+    discovering = true;
+    roon.extension_reginfo.display_version = displayVersion();
+    roon.start_discovery();
+}
+
+engine.on("status", (st) => {
+    if (!st.version || st.version === engineVersion) return;
+    engineVersion = st.version;
+    if (!discovering) return startDiscovery();
+    roon.extension_reginfo.display_version = displayVersion();
+    log(`engine is now ${engineVersion}: registering with Roon again`);
+    roon.disconnect_all();
+    // Discovery reconnects on its next scan instead of within a minute.
+    roon.scan_count = -1;
+});
+setTimeout(startDiscovery, 5000);
+
 log(`roon-extension-dsd-engine ${version} started (socket ${SOCKET}, inbox ${INBOX_DIR})`);

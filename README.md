@@ -110,7 +110,10 @@ floor any measurement near -100 dB.)
    Mark Levinson extension, max sample rate / bit depth at defaults
    (the loopback accepts up to 768 kHz, so everything passes bit-perfect).
 4. Settings → Extensions: both "DSD Engine" and the Mark Levinson extension
-   should be paired. The DSD Engine settings page is organized into
+   should be paired. The DSD Engine entry shows the extension's version
+   with the running engine's exact build, e.g. `1.2.0 · engine 0.3.3+2e8482d`
+   (the commit it was built from; `-dirty` means uncommitted changes), also
+   the second line of its settings page. The settings page is organized into
    sections: **Output** (mode; PCM rate 352.8/384 or 176.4/192 kHz, headroom,
    dither word length and noise shaping; DSD modulation level; keep-DAC-open),
    the annotated **Upsampling filter** and **Modulator** pickers (with SNR
@@ -281,9 +284,10 @@ to 384 kHz the buffer held at 185 ms with one step in 150 s.
   as JSON, for diagnostics) and `POST /api/save {"values":{...}}` (same
   code path as Save in Roon).
 - Deploy after changes: `deploy/deploy.sh [host] [--force]` (rsync → build
-  on the server with `-C target-cpu=znver4` → Rust + node tests → install
-  engine, tool and extension → restart; the engine restart waits for idle
-  unless `--force`). One-time SMB inbox setup: `sudo deploy/setup-share.sh`.
+  on the server with `-C target-cpu=znver4`, stamping the engine's version
+  with the local commit → Rust + node tests → install engine, tool and
+  extension → restart; the engine restart waits for idle unless `--force`).
+  One-time SMB inbox setup: `sudo deploy/setup-share.sh`.
 - Kernel rollback without a rebuild: add `Environment=DSD_KERNELS=scalar`
   (original code) or `exact` (byte-identical SIMD only) to
   `dsd-engine.service`; `DSD_EF_ASM=0` disables just the asm modulator block.

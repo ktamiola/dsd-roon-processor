@@ -22,14 +22,22 @@ done
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 REMOTE_DIR="dsd-roon-processor"
 
+# The engine reports its version with the commit it was built from; the
+# server gets no .git, so it is worked out here. Any uncommitted change,
+# untracked files included, marks the build -dirty.
+BUILD=$(git -C "$SRC_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)
+if [ -n "$BUILD" ] && [ -n "$(git -C "$SRC_DIR" status --porcelain)" ]; then
+  BUILD="$BUILD-dirty"
+fi
+
 echo "=== rsync sources to $HOST:$REMOTE_DIR"
 rsync -a --delete \
   --exclude target --exclude .venv --exclude .git --exclude node_modules \
   --exclude __pycache__ \
   "$SRC_DIR/" "$HOST:$REMOTE_DIR/"
 
-echo "=== build on the server (znver4)"
-ssh "$HOST" "source ~/.cargo/env && cd $REMOTE_DIR && \
+echo "=== build on the server (znver4, build ${BUILD:-unknown})"
+ssh "$HOST" "source ~/.cargo/env && cd $REMOTE_DIR && export DSD_ENGINE_BUILD='$BUILD' && \
   RUSTFLAGS='-C target-cpu=znver4' cargo build --release -p engine -p dsd-tool && \
   RUSTFLAGS='-C target-cpu=znver4' cargo test --release -p dsp-core -p engine 2>&1 | tail -3"
 

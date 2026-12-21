@@ -1,0 +1,110 @@
+<svg viewBox="0 0 1200 430" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <style>
+      .panel { fill:#161b22; stroke:#30363d; stroke-width:1.5; }
+      .inner { fill:#1c2129; stroke:#3d444d; stroke-width:1; }
+      .t2 { fill:#e6edf3; font-size:15px; font-weight:600; }
+      .t3 { fill:#8b949e; font-size:12px; }
+      .t4 { fill:#8b949e; font-size:11px; }
+      .step { fill:#e3b341; font-size:12px; font-weight:700; }
+      .arrow { stroke:#58a6ff; stroke-width:2.2; fill:none; stroke-dasharray:6 8; animation: flow 1.5s linear infinite; }
+      @keyframes flow { to { stroke-dashoffset:-14; } }
+      @media (prefers-reduced-motion: reduce) { .arrow { animation:none; } }
+    </style>
+    <marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 0 L8 4 L0 8 z" fill="#58a6ff"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="428" rx="18" fill="#0e1116" stroke="#2a3038" stroke-width="2"/>
+  <text x="44" y="50" fill="#e6edf3" font-size="19" font-weight="600">Room correction, the lazy way</text>
+  <text x="44" y="74" class="t3">no SSH, no config files — measure, drop the files on a network share, press Save in Roon</text>
+
+  <!-- step 1: measure -->
+  <g>
+    <rect x="44" y="110" width="256" height="240" rx="12" class="panel"/>
+    <circle cx="70" cy="136" r="12" fill="none" stroke="#e3b341" stroke-width="1.5"/>
+    <text x="70" y="140" text-anchor="middle" class="step">1</text>
+    <text x="92" y="141" class="t2">Measure with REW</text>
+    <rect x="68" y="160" width="208" height="110" rx="8" class="inner"/>
+    <!-- room curve: before -->
+    <path d="M84 230 C 104 200, 118 252, 138 222 C 158 196, 172 246, 196 216 C 220 192, 236 234, 260 212"
+          stroke="#f85149" stroke-width="2" fill="none"/>
+    <path d="M84 224 C 120 222, 200 220, 260 219" stroke="#3fb950" stroke-width="1.6" fill="none" stroke-dasharray="4 4"/>
+    <text x="84" y="188" class="t4">your room's response</text>
+    <text x="172" y="259" class="t4">the target</text>
+    <text x="68" y="296" class="t3">sweep from the listening chair,</text>
+    <text x="68" y="313" class="t3">design the EQ / FIR correction in</text>
+    <text x="68" y="330" class="t3">REW's EQ window</text>
+  </g>
+  <path class="arrow" d="M300 230 H 342" marker-end="url(#a)"/>
+
+  <!-- step 2: export -->
+  <g>
+    <rect x="344" y="110" width="236" height="240" rx="12" class="panel"/>
+    <circle cx="370" cy="136" r="12" fill="none" stroke="#e3b341" stroke-width="1.5"/>
+    <text x="370" y="140" text-anchor="middle" class="step">2</text>
+    <text x="392" y="141" class="t2">Export the filters</text>
+    <!-- file cards -->
+    <g>
+      <rect x="368" y="166" width="90" height="56" rx="6" class="inner"/>
+      <text x="380" y="190" class="t3" fill="#c7d0db">EQ .txt</text>
+      <text x="380" y="207" class="t4">filter settings</text>
+      <rect x="470" y="166" width="90" height="56" rx="6" class="inner"/>
+      <text x="482" y="190" class="t3" fill="#c7d0db">.wav</text>
+      <text x="482" y="207" class="t4">impulses L/R</text>
+      <rect x="368" y="232" width="90" height="56" rx="6" class="inner"/>
+      <text x="380" y="256" class="t3" fill="#c7d0db">.zip</text>
+      <text x="380" y="273" class="t4">Roon-style</text>
+      <rect x="470" y="232" width="90" height="56" rx="6" class="inner"/>
+      <text x="482" y="256" class="t3" fill="#c7d0db">any mix</text>
+      <text x="482" y="273" class="t4">of the above</text>
+    </g>
+    <text x="368" y="313" class="t3">one file or many, any rates —</text>
+    <text x="368" y="330" class="t3">missing rates are resampled</text>
+  </g>
+  <path class="arrow" d="M580 230 H 622" marker-end="url(#a)"/>
+
+  <!-- step 3: drop -->
+  <g>
+    <rect x="624" y="110" width="256" height="240" rx="12" class="panel"/>
+    <circle cx="650" cy="136" r="12" fill="none" stroke="#e3b341" stroke-width="1.5"/>
+    <text x="650" y="140" text-anchor="middle" class="step">3</text>
+    <text x="672" y="141" class="t2">Drop them on the share</text>
+    <!-- finder window -->
+    <rect x="648" y="160" width="208" height="124" rx="8" class="inner"/>
+    <rect x="648" y="160" width="208" height="26" rx="8" fill="#242a33"/>
+    <circle cx="664" cy="173" r="4" fill="#f85149" opacity="0.8"/>
+    <circle cx="678" cy="173" r="4" fill="#e3b341" opacity="0.8"/>
+    <circle cx="692" cy="173" r="4" fill="#3fb950" opacity="0.8"/>
+    <text x="752" y="178" text-anchor="middle" class="t4" font-family="ui-monospace, Menlo, monospace">dsd-inbox</text>
+    <path d="M672 212 h24 l6 7 h30 a4 4 0 0 1 4 4 v28 a4 4 0 0 1 -4 4 h-60 a4 4 0 0 1 -4 -4 v-35 a4 4 0 0 1 4 -4 z" fill="#58a6ff" opacity="0.85"/>
+    <text x="702" y="272" text-anchor="middle" class="t4">Living Room</text>
+    <path d="M770 212 h24 l6 7 h30 a4 4 0 0 1 4 4 v28 a4 4 0 0 1 -4 4 h-60 a4 4 0 0 1 -4 -4 v-35 a4 4 0 0 1 4 -4 z" fill="#3d444d"/>
+    <text x="800" y="272" text-anchor="middle" class="t4">Imported</text>
+    <text x="648" y="313" class="t3">Finder → Cmd+K →</text>
+    <text x="648" y="330" class="t3" font-family="ui-monospace, Menlo, monospace" font-size="11.5">smb://your-server/dsd-inbox</text>
+  </g>
+  <path class="arrow" d="M880 230 H 922" marker-end="url(#a)"/>
+
+  <!-- step 4: apply -->
+  <g>
+    <rect x="924" y="110" width="232" height="240" rx="12" class="panel"/>
+    <circle cx="950" cy="136" r="12" fill="none" stroke="#e3b341" stroke-width="1.5"/>
+    <text x="950" y="140" text-anchor="middle" class="step">4</text>
+    <text x="972" y="141" class="t2">Save in Roon</text>
+    <!-- roon settings card -->
+    <rect x="948" y="160" width="184" height="124" rx="8" class="inner"/>
+    <text x="962" y="184" class="t4" font-size="10">Settings → Extensions → DSD Engine</text>
+    <rect x="962" y="196" width="156" height="22" rx="4" fill="#242a33"/>
+    <text x="970" y="211" class="t4">Name: <tspan fill="#c7d0db">Living Room</tspan></text>
+    <rect x="962" y="224" width="156" height="22" rx="4" fill="#243524"/>
+    <text x="970" y="239" class="t4" fill="#3fb950">✓ validated at every rate</text>
+    <rect x="962" y="252" width="100" height="22" rx="11" fill="#e3b341"/>
+    <text x="1012" y="267" text-anchor="middle" font-size="12" font-weight="700" fill="#161b22">Import on Save</text>
+    <text x="948" y="313" class="t3">applied mid-track with a fade;</text>
+    <text x="948" y="330" class="t3">level-matched A/B bypass built in</text>
+  </g>
+
+  <text x="600" y="396" text-anchor="middle" class="t4">the staged profile is checked with the engine's own loader (taps, peak gain, headroom) before it can go live — a bad file can't take the system down</text>
+</svg>

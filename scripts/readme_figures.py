@@ -66,6 +66,12 @@ plt.rcParams.update({
 })
 
 
+def save(fig, out, name):
+    fig.savefig(os.path.join(out, name + ".svg"))
+    if os.environ.get("READMEFIG_PNG"):
+        fig.savefig(os.path.join(out, name + ".png"), dpi=150)
+
+
 def style_axes(ax):
     for s in ax.spines.values():
         s.set_color(GRID)
@@ -124,7 +130,7 @@ def fig_upsampling(data, out):
     style_axes(ax)
     ax.legend(loc="upper right", frameon=False, fontsize=10)
     fig.tight_layout()
-    fig.savefig(os.path.join(out, "upsampling.svg"))
+    save(fig, out, "upsampling")
     plt.close(fig)
 
 
@@ -174,7 +180,7 @@ def fig_filters(data, out):
     fig.suptitle("The engine's five upsampling filters (real production designs, 44.1 kHz source)",
                  y=1.0, fontsize=12.5)
     fig.tight_layout(rect=(0, 0, 1, 0.97))
-    fig.savefig(os.path.join(out, "filters.svg"))
+    save(fig, out, "filters")
     plt.close(fig)
 
 
@@ -205,13 +211,14 @@ def fig_dsd_noise(spectrum_csv, out):
     fig, ax = plt.subplots(figsize=(10.4, 4.6))
     ax.semilogx(fx, px, color=CYAN, linewidth=0.9)
     ax.axvspan(20, 20_000, color=GOLD, alpha=0.08)
-    ax.text(600, -24, "the music band\n20 Hz – 20 kHz", color=GOLD, fontsize=10, ha="center")
-    ax.annotate("test tone, 1 kHz", xy=(1_000, -6), xytext=(60, -4),
+    ax.text(200, -38, "the music band\n20 Hz – 20 kHz", color=GOLD, fontsize=10, ha="center")
+    ax.annotate("test tone, 1 kHz at −6 dB", xy=(1_000, -7), xytext=(25, -12),
                 color=TEXT, fontsize=9.5,
                 arrowprops=dict(arrowstyle="->", color=DIM, lw=0.8))
-    ax.text(300_000, -75, "shaped quantization noise —\npushed far above hearing,\nfiltered by the DAC's own stage",
+    ax.text(300_000, -85, "shaped quantization noise —\npushed far above hearing,\nremoved by the DAC's analog stage",
             color=DIM, fontsize=9.5, ha="center")
-    ax.text(2_000, -187, "noise floor in the music band: below −180 dB", color=CYAN, fontsize=9.5)
+    ax.text(4_500, -170, "signal-to-noise inside the music band:\n176.7 dB measured (the gentle shelf on the\nleft is the analyzer window, not noise)",
+            color=CYAN, fontsize=9, ha="center")
     ax.set_xlim(10, hi)
     ax.set_ylim(-200, 6)
     ax.set_xlabel("frequency (Hz, log scale)")
@@ -219,7 +226,7 @@ def fig_dsd_noise(spectrum_csv, out):
     ax.set_title("What the engine's DSD128 output actually looks like (measured on the real chain)", pad=12)
     style_axes(ax)
     fig.tight_layout()
-    fig.savefig(os.path.join(out, "dsd-noise.svg"))
+    save(fig, out, "dsd-noise")
     plt.close(fig)
 
 
@@ -252,7 +259,7 @@ def fig_performance(bench_dir, out):
         ax.text(b * 1.12, yi + h / 2 + 0.02, f"{b:.1f}×", va="center", color=DIM, fontsize=9)
         ax.text(a * 1.12, yi - h / 2 - 0.02, f"{a:.1f}×", va="center", color=GOLD, fontsize=9)
     ax.axvline(1.0, color=RED, linewidth=1.0, alpha=0.8)
-    ax.text(1.0, len(configs) - 0.25, " 1× = real time", color=RED, fontsize=9, va="bottom")
+    ax.text(1.12, -0.52, "1× = real time", color=RED, fontsize=9, va="top")
     ax.set_xscale("log")
     ax.set_xlim(0.1, 2_000)
     ax.set_yticks(y)
@@ -262,7 +269,7 @@ def fig_performance(bench_dir, out):
     ax.legend(loc="lower right", frameon=False, fontsize=9.5)
     style_axes(ax)
     fig.tight_layout()
-    fig.savefig(os.path.join(out, "performance.svg"))
+    save(fig, out, "performance")
     plt.close(fig)
 
 

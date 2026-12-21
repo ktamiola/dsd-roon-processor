@@ -1,0 +1,98 @@
+<svg viewBox="0 0 1200 560" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <style>
+      .panel { fill:#161b22; stroke:#30363d; stroke-width:1.5; }
+      .stage { fill:#1c2129; stroke:#3d444d; stroke-width:1.2; }
+      .t2 { fill:#e6edf3; font-size:14.5px; font-weight:600; }
+      .t3 { fill:#8b949e; font-size:12px; }
+      .t4 { fill:#8b949e; font-size:11px; }
+      .core { fill:#e3b341; font-size:10.5px; font-weight:600; }
+      .signal { stroke:#58a6ff; stroke-width:2.2; fill:none; }
+      .flow { stroke-dasharray:6 8; animation: flow 1.5s linear infinite; }
+      @keyframes flow { to { stroke-dashoffset:-14; } }
+      @media (prefers-reduced-motion: reduce) { .flow { animation:none; } }
+    </style>
+    <marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 0 L8 4 L0 8 z" fill="#58a6ff"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="558" rx="18" fill="#0e1116" stroke="#2a3038" stroke-width="2"/>
+  <text x="44" y="50" fill="#e6edf3" font-size="19" font-weight="600">What happens to the music</text>
+  <text x="44" y="74" class="t3">every box is engine code; Roon's own DSP stays off — it only delivers the bits</text>
+
+  <!-- row 1: source side -->
+  <g>
+    <rect x="44" y="104" width="200" height="74" rx="10" class="stage"/>
+    <text x="60" y="131" class="t2">Roon plays the album</text>
+    <text x="60" y="150" class="t3">bit-perfect — PCM, or native</text>
+    <text x="60" y="165" class="t3">DSD64…DSD512 and DoP</text>
+
+    <path class="signal flow" d="M244 141 H 294" marker-end="url(#a)"/>
+
+    <rect x="296" y="104" width="186" height="74" rx="10" class="stage"/>
+    <text x="312" y="131" class="t2">Virtual sound card</text>
+    <text x="312" y="150" class="t3">an ALSA loopback inside</text>
+    <text x="312" y="165" class="t3">the server — no extra box</text>
+
+    <path class="signal flow" d="M482 141 H 532" marker-end="url(#a)"/>
+
+    <rect x="534" y="104" width="226" height="74" rx="10" class="stage"/>
+    <text x="550" y="131" class="t2">Capture <tspan class="core">core 1</tspan></text>
+    <text x="550" y="150" class="t3">clicks from seeks faded out;</text>
+    <text x="550" y="165" class="t3">DSD albums decoded to PCM here</text>
+  </g>
+
+  <!-- split to channels -->
+  <path class="signal flow" d="M760 141 C 840 141, 840 141, 870 162 C 900 183, 920 196, 940 214" marker-end="url(#a)"/>
+  <path class="signal flow" d="M760 141 C 840 141, 850 160, 862 196 C 874 232, 880 260, 893 290" opacity="0.0"/>
+  <text x="864" y="150" class="t4">one core per channel</text>
+
+  <!-- per-channel lanes -->
+  <g>
+    <rect x="700" y="216" width="456" height="128" rx="12" class="panel"/>
+    <text x="722" y="243" class="t2">Left channel <tspan class="core">core 2 → 4</tspan></text>
+    <rect x="722" y="256" width="196" height="64" rx="8" class="stage"/>
+    <text x="736" y="280" class="t2" font-size="13">Room correction</text>
+    <text x="736" y="297" class="t4">your REW filters: EQ + FIR</text>
+    <text x="736" y="311" class="t4">with automatic headroom</text>
+    <path class="signal flow" d="M918 288 H 948" marker-end="url(#a)"/>
+    <rect x="950" y="256" width="186" height="64" rx="8" class="stage"/>
+    <text x="964" y="280" class="t2" font-size="13">Upsample ×8</text>
+    <text x="964" y="297" class="t4">your pick of 5 filters,</text>
+    <text x="964" y="311" class="t4">to 352.8 / 384 kHz</text>
+  </g>
+  <g>
+    <rect x="700" y="356" width="456" height="54" rx="12" class="panel" opacity="0.75"/>
+    <text x="722" y="379" class="t2" opacity="0.8">Right channel <tspan class="core">core 3 → 5</tspan></text>
+    <text x="722" y="397" class="t4">the same chain, on its own cores, in parallel</text>
+  </g>
+  <path class="signal flow" d="M700 288 C 560 288, 560 288, 520 310 C 490 327, 480 350, 478 380" marker-end="url(#a)"/>
+
+  <!-- output row -->
+  <g>
+    <rect x="44" y="420" width="256" height="92" rx="10" class="stage"/>
+    <text x="60" y="447" class="t2">Noise-shaped dither</text>
+    <text x="60" y="466" class="t3">to clean 24-bit PCM —</text>
+    <text x="60" y="481" class="t3">the DAC's own modulator does</text>
+    <text x="60" y="496" class="t3">the final PCM → DSD step</text>
+
+    <path class="signal flow" d="M300 466 H 350" marker-end="url(#a)"/>
+
+    <rect x="352" y="420" width="196" height="92" rx="10" class="stage"/>
+    <text x="368" y="447" class="t2">To the DAC <tspan class="core">core 1</tspan></text>
+    <text x="368" y="466" class="t3">USB, clock-trimmed so the</text>
+    <text x="368" y="481" class="t3">buffer never drifts; rate</text>
+    <text x="368" y="496" class="t3">changes without clicks</text>
+  </g>
+
+  <!-- optional DSD branch -->
+  <g opacity="0.85">
+    <rect x="44" y="528" width="504" height="1" fill="none"/>
+    <rect x="600" y="438" width="320" height="58" rx="10" fill="#161b22" stroke="#e3b341" stroke-width="1" stroke-dasharray="5 4"/>
+    <text x="616" y="461" class="t2" font-size="13">Optional: the engine's own DSD64/128</text>
+    <text x="616" y="479" class="t4">1-bit sigma-delta modulators over DoP <tspan class="core">cores 4·5</tspan> — for A/B listening</text>
+  </g>
+  <path class="signal" d="M478 412 v8" opacity="0"/>
+  <text x="960" y="530" class="t4" text-anchor="end">all math in 64-bit floats · ~300× real time at the default settings</text>
+</svg>

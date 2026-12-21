@@ -34,6 +34,8 @@ fn full_chain_snr_gate_dsd128() {
         modulator: Some(md),
         room: None,
         dither_bits: 24,
+        pcm_noise_shaping: true,
+        pcm_mult: 8,
         conv_block: 1024,
     };
     let seconds = 3.0;

@@ -133,12 +133,49 @@ pub fn resample_ir(ir: &[f64], fs_from: u32, fs_to: u32) -> Vec<f64> {
     out
 }
 
+/// Where a channel's FIR came from (for status reports and the extension UI).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FirInfo {
+    pub file: String,
+    pub file_rate: u32,
+    /// Tap count at the session rate (after any resampling).
+    pub taps: usize,
+    pub resampled: bool,
+    /// Position of the IR's absolute peak at the session rate, ms.
+    pub peak_ms: f64,
+}
+
+/// Channel classification from a file stem: `_L`/`left` tokens and friends.
+/// `None` means no (or contradictory) channel marker: treat as shared.
+pub fn channel_from_stem(stem: &str) -> Option<char> {
+    let up = stem.to_uppercase();
+    let mut l = false;
+    let mut r = false;
+    for tok in up.split(|c: char| !c.is_ascii_alphanumeric()) {
+        match tok {
+            "L" | "LEFT" => l = true,
+            "R" | "RIGHT" => r = true,
+            _ => {}
+        }
+    }
+    match (l, r) {
+        (true, false) => Some('L'),
+        (false, true) => Some('R'),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RoomProfile {
     pub name: String,
-    pub peq: Vec<PeqBand>,
+    pub peq_l: Vec<PeqBand>,
+    pub peq_r: Vec<PeqBand>,
+    pub peq_src_l: Option<String>,
+    pub peq_src_r: Option<String>,
     pub fir_l: Option<Vec<f64>>,
     pub fir_r: Option<Vec<f64>>,
+    pub fir_info_l: Option<FirInfo>,
+    pub fir_info_r: Option<FirInfo>,
     /// Negative gain (dB) that makes the worst-case boost unity, minus 1 dB.
     pub headroom_db: f64,
     pub notes: Vec<String>,
@@ -148,21 +185,42 @@ impl RoomProfile {
     pub fn bypass() -> Self {
         Self {
             name: "bypass".into(),
-            peq: Vec::new(),
+            peq_l: Vec::new(),
+            peq_r: Vec::new(),
+            peq_src_l: None,
+            peq_src_r: None,
             fir_l: None,
             fir_r: None,
+            fir_info_l: None,
+            fir_info_r: None,
             headroom_db: 0.0,
             notes: Vec::new(),
         }
     }
 
-    pub fn biquads(&self, fs: f64) -> Vec<BiquadCoeffs> {
-        self.peq.iter().map(|b| b.coeffs(fs)).collect()
+    pub fn peq(&self, channel: usize) -> &[PeqBand] {
+        if channel == 0 { &self.peq_l } else { &self.peq_r }
+    }
+
+    pub fn biquads(&self, fs: f64, channel: usize) -> Vec<BiquadCoeffs> {
+        self.peq(channel).iter().map(|b| b.coeffs(fs)).collect()
+    }
+
+    /// Strip the actual correction (PEQ + FIR) but keep the headroom, name
+    /// and source info: a level-matched A/B bypass. The output level then
+    /// matches the corrected path exactly outside the corrected bands.
+    pub fn strip_correction(&mut self) {
+        self.peq_l.clear();
+        self.peq_r.clear();
+        self.fir_l = None;
+        self.fir_r = None;
+        self.notes.push("bypassed (level-matched A/B)".into());
     }
 
     /// Peak combined magnitude across 10 Hz .. 0.45*fs, log-spaced.
     pub fn peak_gain_db(&self, fs: f64) -> f64 {
-        let chain = BiquadChain::new(self.biquads(fs));
+        let chain_l = BiquadChain::new(self.biquads(fs, 0));
+        let chain_r = BiquadChain::new(self.biquads(fs, 1));
         let fir_mag = |taps: &Option<Vec<f64>>, f: f64| -> f64 {
             match taps {
                 Some(t) => crate::filter_design::magnitude_db(t, f / fs),
@@ -175,9 +233,8 @@ impl RoomProfile {
         let fmax = 0.45 * fs;
         for i in 0..n {
             let f = fmin * (fmax / fmin).powf(i as f64 / (n - 1) as f64);
-            let pq = chain.magnitude_db(fs, f);
-            let l = pq + fir_mag(&self.fir_l, f);
-            let r = pq + fir_mag(&self.fir_r, f);
+            let l = chain_l.magnitude_db(fs, f) + fir_mag(&self.fir_l, f);
+            let r = chain_r.magnitude_db(fs, f) + fir_mag(&self.fir_r, f);
             peak = peak.max(l).max(r);
         }
         peak.max(0.0)
@@ -185,33 +242,60 @@ impl RoomProfile {
 
     /// Load a profile directory for a given session rate.
     ///
-    /// Convention: optional one `*.txt` with a REW parametric EQ export
-    /// (applied to both channels) and optional per-channel FIR WAVs named
+    /// Convention: optional REW parametric EQ text exports (one shared `.txt`
+    /// for both channels, or per-channel files marked `_L`/`_R`/`left`/
+    /// `right` in the name) and optional per-channel FIR WAVs named
     /// `<anything>_L_<rate>.wav` / `<anything>_R_<rate>.wav`. If the exact
     /// rate is missing the closest available one is resampled at load.
+    /// Dotfiles and non-txt/wav files (e.g. `profile.json`) are ignored.
+    /// Files are visited in name order, so loading is deterministic.
     pub fn load(dir: &Path, fs_in: u32) -> anyhow::Result<Self> {
         let name = dir
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "profile".into());
-        let mut peq = Vec::new();
         let mut notes = Vec::new();
 
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                !p.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .starts_with('.')
+            })
+            .collect();
+        paths.sort();
+
+        // (channel-or-shared, bands, file name); first match per slot wins.
+        let mut peq_specific: [Option<(Vec<PeqBand>, String)>; 2] = [None, None];
+        let mut peq_shared: Option<(Vec<PeqBand>, String)> = None;
         let mut wavs: Vec<(char, u32, PathBuf)> = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let p = entry?.path();
+
+        for p in &paths {
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let fname = p.file_name().unwrap().to_string_lossy().into_owned();
             if ext == "txt" {
-                let text = std::fs::read_to_string(&p)?;
+                let text = std::fs::read_to_string(p)?;
                 let (bands, skipped) = parse_peq_text(&text);
-                if !bands.is_empty() && peq.is_empty() {
-                    peq = bands;
-                    notes.push(format!("peq: {} ({} bands)", p.file_name().unwrap().to_string_lossy(), peq.len()));
-                }
                 notes.extend(skipped);
+                if bands.is_empty() {
+                    continue;
+                }
+                match channel_from_stem(stem) {
+                    Some('L') if peq_specific[0].is_none() => {
+                        peq_specific[0] = Some((bands, fname));
+                    }
+                    Some('R') if peq_specific[1].is_none() => {
+                        peq_specific[1] = Some((bands, fname));
+                    }
+                    None if peq_shared.is_none() => peq_shared = Some((bands, fname)),
+                    _ => notes.push(format!("peq: ignoring extra file {fname}")),
+                }
             } else if ext == "wav" {
-                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_uppercase();
-                let parts: Vec<&str> = stem.rsplitn(3, '_').collect();
+                let up = stem.to_uppercase();
+                let parts: Vec<&str> = up.rsplitn(3, '_').collect();
                 // parts[0] = rate, parts[1] = channel
                 if parts.len() >= 2 {
                     if let Ok(rate) = parts[0].parse::<u32>() {
@@ -224,11 +308,30 @@ impl RoomProfile {
             }
         }
 
-        let mut load_ch = |ch: char| -> anyhow::Result<Option<Vec<f64>>> {
+        let take = |slot: Option<(Vec<PeqBand>, String)>| match slot {
+            Some((bands, file)) => (bands, Some(file)),
+            None => (Vec::new(), None),
+        };
+        let (peq_l, peq_src_l) = take(peq_specific[0].take().or_else(|| peq_shared.clone()));
+        let (peq_r, peq_src_r) = take(peq_specific[1].take().or(peq_shared));
+        if let Some(f) = &peq_src_l {
+            notes.push(format!("peq L: {f} ({} bands)", peq_l.len()));
+        }
+        if let Some(f) = &peq_src_r {
+            if peq_src_l.as_deref() == Some(f.as_str()) {
+                // Shared file: single note.
+                let last = notes.last_mut().unwrap();
+                *last = format!("peq: {f} ({} bands, both channels)", peq_l.len());
+            } else {
+                notes.push(format!("peq R: {f} ({} bands)", peq_r.len()));
+            }
+        }
+
+        let mut load_ch = |ch: char| -> anyhow::Result<(Option<Vec<f64>>, Option<FirInfo>)> {
             let mut cands: Vec<&(char, u32, PathBuf)> =
                 wavs.iter().filter(|(c, _, _)| *c == ch).collect();
             if cands.is_empty() {
-                return Ok(None);
+                return Ok((None, None));
             }
             // Prefer exact rate, then same family, then highest rate.
             cands.sort_by_key(|(_, r, _)| {
@@ -240,25 +343,39 @@ impl RoomProfile {
             let (ir, file_rate) = read_ir_wav(path)?;
             anyhow::ensure!(file_rate == *rate || *rate == 0, "rate in filename differs from wav header");
             let ir = resample_ir(&ir, file_rate, fs_in);
+            let fname = path.file_name().unwrap().to_string_lossy().into_owned();
             if file_rate != fs_in {
-                notes.push(format!(
-                    "fir {ch}: resampled {} -> {} ({})",
-                    file_rate,
-                    fs_in,
-                    path.file_name().unwrap().to_string_lossy()
-                ));
+                notes.push(format!("fir {ch}: resampled {} -> {} ({})", file_rate, fs_in, fname));
             }
-            Ok(Some(ir))
+            let peak_at = ir
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let info = FirInfo {
+                file: fname,
+                file_rate,
+                taps: ir.len(),
+                resampled: file_rate != fs_in,
+                peak_ms: peak_at as f64 * 1000.0 / fs_in as f64,
+            };
+            Ok((Some(ir), Some(info)))
         };
 
-        let fir_l = load_ch('L')?;
-        let fir_r = load_ch('R')?;
+        let (fir_l, fir_info_l) = load_ch('L')?;
+        let (fir_r, fir_info_r) = load_ch('R')?;
 
         let mut profile = Self {
             name,
-            peq,
+            peq_l,
+            peq_r,
+            peq_src_l,
+            peq_src_r,
             fir_l,
             fir_r,
+            fir_info_l,
+            fir_info_r,
             headroom_db: 0.0,
             notes,
         };
@@ -302,21 +419,96 @@ Filter  5: ON  None
 
     #[test]
     fn headroom_covers_boost() {
-        let profile = RoomProfile {
-            name: "t".into(),
-            peq: vec![PeqBand {
-                kind: PeqKind::Peaking,
-                fc: 63.0,
-                gain_db: 5.0,
-                q: 3.0,
-            }],
-            fir_l: None,
-            fir_r: None,
-            headroom_db: 0.0,
-            notes: vec![],
+        let band = PeqBand {
+            kind: PeqKind::Peaking,
+            fc: 63.0,
+            gain_db: 5.0,
+            q: 3.0,
         };
+        let mut profile = RoomProfile::bypass();
+        profile.peq_l = vec![band];
+        profile.peq_r = vec![band];
         let peak = profile.peak_gain_db(48_000.0);
         assert!((peak - 5.0).abs() < 0.1, "peak {peak}");
+        // A boost on one channel only must still dominate the headroom.
+        profile.peq_r = vec![PeqBand {
+            kind: PeqKind::Peaking,
+            fc: 120.0,
+            gain_db: 9.0,
+            q: 2.0,
+        }];
+        let peak = profile.peak_gain_db(48_000.0);
+        assert!((peak - 9.0).abs() < 0.2, "peak {peak}");
+    }
+
+    #[test]
+    fn strip_correction_keeps_headroom() {
+        let mut profile = RoomProfile::bypass();
+        profile.peq_l = vec![PeqBand {
+            kind: PeqKind::Peaking,
+            fc: 63.0,
+            gain_db: 5.0,
+            q: 3.0,
+        }];
+        profile.fir_l = Some(vec![1.0, 0.5]);
+        profile.headroom_db = -6.0;
+        profile.strip_correction();
+        assert!(profile.peq_l.is_empty() && profile.fir_l.is_none());
+        assert_eq!(profile.headroom_db, -6.0);
+    }
+
+    #[test]
+    fn channel_tokens() {
+        assert_eq!(channel_from_stem("peq_L"), Some('L'));
+        assert_eq!(channel_from_stem("living room left"), Some('L'));
+        assert_eq!(channel_from_stem("Right-eq"), Some('R'));
+        assert_eq!(channel_from_stem("filter_R_48000"), Some('R'));
+        assert_eq!(channel_from_stem("peq"), None);
+        assert_eq!(channel_from_stem("l and r"), None, "contradictory tokens are shared");
+        assert_eq!(channel_from_stem("ultra"), None, "tokens, not substrings");
+    }
+
+    #[test]
+    fn per_channel_peq_files() {
+        let dir = std::env::temp_dir().join(format!("rew-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |n: &str, body: &str| std::fs::write(dir.join(n), body).unwrap();
+        write(
+            "peq_L.txt",
+            "Filter  1: ON  PK       Fc    52.5 Hz  Gain  -3.20 dB  Q  4.303\n",
+        );
+        write(
+            "peq_R.txt",
+            "Filter  1: ON  PK       Fc    80.0 Hz  Gain  -2.00 dB  Q  2.000\n\
+             Filter  2: ON  LS       Fc    90.0 Hz  Gain   1.00 dB  Q  0.707\n",
+        );
+        // Dotfiles and json must be ignored.
+        write(".hidden.txt", "Filter  1: ON  PK  Fc 1 Hz  Gain 20 dB  Q 1\n");
+        std::fs::write(dir.join("profile.json"), "{}").unwrap();
+
+        let p = RoomProfile::load(&dir, 48_000).unwrap();
+        assert_eq!(p.peq_l.len(), 1);
+        assert_eq!(p.peq_r.len(), 2);
+        assert_eq!(p.peq_src_l.as_deref(), Some("peq_L.txt"));
+        assert_eq!(p.peq_src_r.as_deref(), Some("peq_R.txt"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn shared_peq_applies_to_both() {
+        let dir = std::env::temp_dir().join(format!("rew-test-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("room.txt"),
+            "Filter  1: ON  PK       Fc    52.5 Hz  Gain  -3.20 dB  Q  4.303\n",
+        )
+        .unwrap();
+        let p = RoomProfile::load(&dir, 44_100).unwrap();
+        assert_eq!(p.peq_l.len(), 1);
+        assert_eq!(p.peq_r.len(), 1);
+        assert_eq!(p.peq_src_l.as_deref(), Some("room.txt"));
+        assert_eq!(p.peq_src_r.as_deref(), Some("room.txt"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

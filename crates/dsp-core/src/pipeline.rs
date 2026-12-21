@@ -71,6 +71,11 @@ pub struct ChainConfig {
     pub modulator: Option<ModulatorDef>,
     pub room: Option<RoomProfile>,
     pub dither_bits: u32,
+    /// PCM mode only: TPDF dither noise shaping (2nd-order) on or off.
+    pub pcm_noise_shaping: bool,
+    /// PCM mode only: output-rate multiplier over the family base rate
+    /// (8 -> 352.8/384 kHz, 4 -> 176.4/192 kHz).
+    pub pcm_mult: u32,
     /// Convolution partition / processing block at the input rate.
     pub conv_block: usize,
 }
@@ -78,7 +83,7 @@ pub struct ChainConfig {
 impl ChainConfig {
     /// The PCM rate at the front/back boundary.
     pub fn mid_rate(&self) -> u32 {
-        stage1_target(self.fs_in, self.mode == OutputMode::Pcm)
+        stage1_target(self.fs_in, self.mode == OutputMode::Pcm, self.pcm_mult)
     }
 
     /// Final rate on the wire (DSD bit rate or PCM sample rate).
@@ -121,7 +126,7 @@ impl FrontChain {
     pub fn new(cfg: &ChainConfig, channel: usize) -> Self {
         let fs = cfg.fs_in;
         let peq = match &cfg.room {
-            Some(r) => BiquadChain::new(r.biquads(fs as f64)),
+            Some(r) => BiquadChain::new(r.biquads(fs as f64, channel)),
             None => BiquadChain::new(Vec::new()),
         };
         let fir = cfg.room.as_ref().and_then(|r| {
@@ -220,7 +225,11 @@ impl BackChain {
                 })
             }
             OutputMode::Pcm => Ok(BackChain::Pcm {
-                dither: TpdfDither::new(cfg.dither_bits, true, 0x5eed + channel as u64),
+                dither: TpdfDither::new(
+                    cfg.dither_bits,
+                    cfg.pcm_noise_shaping,
+                    0x5eed + channel as u64,
+                ),
             }),
             OutputMode::Passthrough => anyhow::bail!("passthrough has no back chain"),
         }
@@ -272,6 +281,14 @@ impl BackChain {
                 m.limited += limiter.limited;
                 Some(m)
             }
+            _ => None,
+        }
+    }
+
+    /// PCM path: samples clamped at digital full scale so far.
+    pub fn pcm_clips(&self) -> Option<u64> {
+        match self {
+            BackChain::Pcm { dither } => Some(dither.clips()),
             _ => None,
         }
     }
@@ -363,6 +380,8 @@ mod tests {
             modulator: Some(test_modulator()),
             room: None,
             dither_bits: 24,
+            pcm_noise_shaping: true,
+            pcm_mult: 8,
             conv_block: 1024,
         };
         let mut ch = OfflineChannel::new(&cfg, 0).unwrap();
@@ -391,6 +410,8 @@ mod tests {
             modulator: Some(test_modulator()),
             room: None,
             dither_bits: 24,
+            pcm_noise_shaping: true,
+            pcm_mult: 8,
             conv_block: 1024,
         };
         let db = |g: f64| 20.0 * g.log10();
@@ -421,6 +442,8 @@ mod tests {
                 modulator: None,
                 room: None,
                 dither_bits: 24,
+                pcm_noise_shaping: true,
+                pcm_mult: 8,
                 conv_block: 1024,
             };
             assert_eq!(cfg.out_rate(), want);
@@ -440,6 +463,84 @@ mod tests {
     }
 
     #[test]
+    fn pcm_x4_rates() {
+        for (fs_in, want) in [
+            (44_100u32, 176_400u32),
+            (48_000, 192_000),
+            (96_000, 192_000),
+            (176_400, 176_400),
+            (352_800, 352_800), // never downsample
+        ] {
+            let cfg = ChainConfig {
+                fs_in,
+                mode: OutputMode::Pcm,
+                filter: FilterStyle::Short,
+                level_db: 0.0,
+                pcm_headroom_db: 0.0,
+                modulator: None,
+                room: None,
+                dither_bits: 24,
+                pcm_noise_shaping: true,
+                pcm_mult: 4,
+                conv_block: 1024,
+            };
+            assert_eq!(cfg.out_rate(), want, "fs_in {fs_in}");
+            let mut ch = OfflineChannel::new(&cfg, 0).unwrap();
+            let input = vec![0.1f64; fs_in as usize / 10];
+            let mut out = Vec::new();
+            ch.run_pcm(&input, &mut out);
+            let ratio = want as f64 / fs_in as f64;
+            let expect = (input.len() as f64 * ratio) as usize;
+            assert!(
+                (out.len() as i64 - expect as i64).unsigned_abs() < 64,
+                "fs_in {fs_in}: {} vs {}",
+                out.len(),
+                expect
+            );
+        }
+    }
+
+    #[test]
+    fn per_channel_peq_is_applied_per_channel() {
+        // A profile with a strong L-only low-shelf: channel 0 output level
+        // must differ from channel 1 for the same input.
+        let mut room = RoomProfile::bypass();
+        room.peq_l = vec![crate::rew::PeqBand {
+            kind: crate::rew::PeqKind::LowShelf,
+            fc: 10_000.0,
+            gain_db: -12.0,
+            q: 0.707,
+        }];
+        let cfg = ChainConfig {
+            fs_in: 44_100,
+            mode: OutputMode::Pcm,
+            filter: FilterStyle::Short,
+            level_db: 0.0,
+            pcm_headroom_db: 0.0,
+            modulator: None,
+            room: Some(room),
+            dither_bits: 24,
+            pcm_noise_shaping: true,
+            pcm_mult: 8,
+            conv_block: 1024,
+        };
+        let input: Vec<f64> = (0..44_100)
+            .map(|i| 0.25 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 44_100.0).sin())
+            .collect();
+        let rms = |v: &[i32]| {
+            let s: f64 = v.iter().map(|&x| (x as f64).powi(2)).sum();
+            (s / v.len() as f64).sqrt()
+        };
+        let mut out_l = Vec::new();
+        let mut out_r = Vec::new();
+        OfflineChannel::new(&cfg, 0).unwrap().run_pcm(&input, &mut out_l);
+        OfflineChannel::new(&cfg, 1).unwrap().run_pcm(&input, &mut out_r);
+        let (l, r) = (rms(&out_l[100_000..]), rms(&out_r[100_000..]));
+        let delta_db = 20.0 * (r / l).log10();
+        assert!(delta_db > 10.0, "L shelf must cut ~12 dB, got {delta_db:.1}");
+    }
+
+    #[test]
     fn dsd_mode_with_room_correction_block_framing() {
         let mut room = RoomProfile::bypass();
         room.fir_l = Some({
@@ -456,6 +557,8 @@ mod tests {
             modulator: Some(test_modulator()),
             room: Some(room),
             dither_bits: 24,
+            pcm_noise_shaping: true,
+            pcm_mult: 8,
             conv_block: 1024,
         };
         let mut ch = OfflineChannel::new(&cfg, 0).unwrap();

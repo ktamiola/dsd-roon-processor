@@ -484,10 +484,12 @@
       running ? `${kHz(en.fs_in)} PCM` : "IDLE",
       "Roon RAAT · bit-perfect", running);
 
-    const rcOn = en.rc_profile && en.rc_profile !== "off" && en.rc_profile !== "bypass";
+    const rcSel = en.rc_profile && en.rc_profile !== "off" && en.rc_profile !== "bypass";
+    const rcOn = rcSel && !en.rc_bypass;
     setStage("rc",
-      rcOn ? en.rc_profile : (en.rc_profile === "bypass" ? "BYPASS" : "OFF"),
-      rcOn ? `REW · ${en.headroom_db} dB` : "—", rcOn && running);
+      rcOn ? en.rc_profile : (rcSel ? "A/B BYPASS" : "OFF"),
+      rcOn ? `REW · ${en.headroom_db} dB` : (rcSel ? `${en.rc_profile} · level-matched` : "—"),
+      rcOn && running);
 
     const midRate = dsd ? 352800 : en.out_rate; // stage-1 lands on 352.8k for DSD
     const ratio = running && en.fs_in ? midRate / en.fs_in : null;

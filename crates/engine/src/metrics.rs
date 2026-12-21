@@ -1,7 +1,16 @@
-//! Shared engine metrics (lock-free, read by the control socket).
+//! Shared engine metrics (lock-free, read by the control socket) and the
+//! engine event log (written only by non-realtime threads).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
+
+pub fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -23,6 +32,82 @@ impl EngineState {
     }
 }
 
+/// One entry in the engine event log. Coalesced repeats bump `count` and
+/// `last_t` instead of flooding the ring.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Event {
+    pub seq: u64,
+    /// First occurrence, epoch seconds.
+    pub t: i64,
+    /// Last occurrence (same as `t` unless coalesced).
+    pub last_t: i64,
+    /// One of: engine | session | error | dropout | signal | settings | maintenance.
+    pub kind: String,
+    pub msg: String,
+    pub count: u64,
+}
+
+/// Fixed-size event ring. Writers are the supervisor and control threads
+/// only (never the realtime audio threads), so a Mutex is fine.
+#[derive(Default)]
+pub struct Events {
+    next_seq: AtomicU64,
+    ring: Mutex<VecDeque<Event>>,
+}
+
+pub const EVENTS_CAP: usize = 256;
+
+impl Events {
+    pub fn push(&self, kind: &str, msg: impl Into<String>) -> u64 {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = now_epoch();
+        let ev = Event {
+            seq,
+            t: now,
+            last_t: now,
+            kind: kind.into(),
+            msg: msg.into(),
+            count: 1,
+        };
+        let mut ring = self.ring.lock().unwrap();
+        ring.push_back(ev);
+        while ring.len() > EVENTS_CAP {
+            ring.pop_front();
+        }
+        seq
+    }
+
+    /// Update a previously pushed event (coalescing); returns false if it
+    /// already fell out of the ring.
+    pub fn amend(&self, seq: u64, msg: Option<String>, add_count: u64) -> bool {
+        let mut ring = self.ring.lock().unwrap();
+        if let Some(ev) = ring.iter_mut().find(|e| e.seq == seq) {
+            if let Some(m) = msg {
+                ev.msg = m;
+            }
+            ev.count += add_count;
+            ev.last_t = now_epoch();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn latest_seq(&self) -> u64 {
+        self.next_seq.load(Ordering::Relaxed)
+    }
+
+    /// Events with seq > `after`, oldest first, capped at `max`.
+    pub fn since(&self, after: u64, max: usize) -> Vec<Event> {
+        let ring = self.ring.lock().unwrap();
+        ring.iter()
+            .filter(|e| e.seq > after)
+            .take(max)
+            .cloned()
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub struct Metrics {
     pub state: AtomicU32,
@@ -39,6 +124,8 @@ pub struct Metrics {
     pub sdm_overloads: AtomicU64,
     pub sdm_resets: AtomicU64,
     pub limited: AtomicU64,
+    /// PCM-mode samples clamped at digital full scale.
+    pub pcm_clips: AtomicU64,
     /// Current rate-shift control value (100000 = nominal).
     pub rate_shift: AtomicI64,
     /// Queued audio (DAC buffer + output rings) in DAC frames.
@@ -47,11 +134,27 @@ pub struct Metrics {
     /// [workerL, workerR, sdmL, sdmR, output]. PPM so that processing-speed
     /// factors stay meaningful up to ~1000x realtime.
     pub busy_ppm: [AtomicU32; 5],
+    /// Worst raw 0.5 s busy window since the session started (not EMA).
+    pub busy_peak_ppm: [AtomicU32; 5],
     pub sessions: AtomicU64,
     /// Headroom applied for the active room profile, dB*100.
     pub headroom_cdb: AtomicI64,
+    /// Engine start, epoch seconds.
+    pub started_at: AtomicI64,
+    /// When the health counters were last reset, epoch seconds.
+    pub counters_since: AtomicI64,
     /// Human-readable notes from the last session build (profile load etc).
     pub notes: Mutex<Vec<String>>,
+    /// Last fatal/build error, cleared by the next successful session.
+    pub last_error: Mutex<Option<String>>,
+    /// Current session descriptor (JSON) while one is live.
+    pub session_info: Mutex<Option<serde_json::Value>>,
+    /// Summary of the previous session (JSON).
+    pub last_session: Mutex<Option<serde_json::Value>>,
+    /// Active room-correction details (JSON) for status reports.
+    pub rc_info: Mutex<serde_json::Value>,
+    /// Engine event log.
+    pub events: Events,
     /// Live waveform envelope ring (written by the capture thread).
     pub levels: LevelsBuf,
 }
@@ -67,6 +170,30 @@ impl Metrics {
             2 => EngineState::Running,
             3 => EngineState::Draining,
             _ => EngineState::Idle,
+        }
+    }
+
+    /// Zero the health counters (dropouts + signal) and stamp the reset time.
+    pub fn reset_counters(&self) {
+        for c in [
+            &self.out_xruns,
+            &self.cap_overruns,
+            &self.ring_underruns,
+            &self.drops,
+            &self.sdm_overloads,
+            &self.sdm_resets,
+            &self.limited,
+            &self.pcm_clips,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+        self.counters_since.store(now_epoch(), Ordering::Relaxed);
+    }
+
+    /// Reset the worst-window busy peaks (at session start).
+    pub fn reset_busy_peaks(&self) {
+        for p in &self.busy_peak_ppm {
+            p.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -160,6 +287,8 @@ impl BusyMeter {
             let frac = self.busy_ns as f64 / elapsed.as_nanos() as f64;
             self.ema_frac = 0.6 * self.ema_frac + 0.4 * frac;
             metrics.busy_ppm[self.slot].store((self.ema_frac * 1e6) as u32, Ordering::Relaxed);
+            // Worst raw window (for the "worst 0.5 s" speed figure).
+            metrics.busy_peak_ppm[self.slot].fetch_max((frac * 1e6) as u32, Ordering::Relaxed);
             self.busy_ns = 0;
             self.window_start = std::time::Instant::now();
         }

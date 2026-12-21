@@ -29,14 +29,17 @@ pub fn ratio(fs_in: u32, fs_out: u32) -> (usize, usize) {
 
 /// The PCM rate the stage-1 upsampler targets for a given output base.
 /// DSD is always produced in the 44.1k family (the MA3 only advertises
-/// 2.8224/5.6448 MHz DSD), so stage-1 lands on 352.8 kHz.
-/// PCM output keeps the source family: 44.1k family -> 352.8k, 48k -> 384k.
-pub fn stage1_target(fs_in: u32, pcm_mode: bool) -> u32 {
-    if pcm_mode && !is_44k1_family(fs_in) {
-        384_000
-    } else {
-        352_800
+/// 2.8224/5.6448 MHz DSD), so stage-1 lands on 352.8 kHz regardless of
+/// `pcm_mult`.
+/// PCM output keeps the source family and scales the family base rate by
+/// `pcm_mult` (8 -> 352.8/384 kHz, 4 -> 176.4/192 kHz). Inputs already at or
+/// above the target keep their own rate: audio is never downsampled.
+pub fn stage1_target(fs_in: u32, pcm_mode: bool, pcm_mult: u32) -> u32 {
+    if !pcm_mode {
+        return 352_800;
     }
+    let base = if is_44k1_family(fs_in) { 44_100 } else { 48_000 };
+    (base * pcm_mult.max(1)).max(fs_in)
 }
 
 #[cfg(test)]
@@ -63,5 +66,26 @@ mod tests {
         assert!(is_44k1_family(352_800));
         assert!(!is_44k1_family(48_000));
         assert!(!is_44k1_family(384_000));
+    }
+
+    #[test]
+    fn stage1_targets() {
+        // DSD modes always land on 352.8k whatever the multiplier.
+        assert_eq!(stage1_target(44_100, false, 8), 352_800);
+        assert_eq!(stage1_target(96_000, false, 4), 352_800);
+        // PCM x8 keeps today's behaviour.
+        assert_eq!(stage1_target(44_100, true, 8), 352_800);
+        assert_eq!(stage1_target(48_000, true, 8), 384_000);
+        assert_eq!(stage1_target(96_000, true, 8), 384_000);
+        assert_eq!(stage1_target(352_800, true, 8), 352_800);
+        // PCM x4 halves the target.
+        assert_eq!(stage1_target(44_100, true, 4), 176_400);
+        assert_eq!(stage1_target(48_000, true, 4), 192_000);
+        assert_eq!(stage1_target(96_000, true, 4), 192_000);
+        assert_eq!(stage1_target(176_400, true, 4), 176_400);
+        // Inputs above the x4 target are never downsampled.
+        assert_eq!(stage1_target(352_800, true, 4), 352_800);
+        assert_eq!(stage1_target(384_000, true, 4), 384_000);
+        assert_eq!(stage1_target(192_000, true, 4), 192_000);
     }
 }

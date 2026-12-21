@@ -1,6 +1,9 @@
 //! dsd-engine: realtime daemon between the ALSA loopback (fed by Roon) and
 //! the Meitner MA3 (DoP DSD). Linux only.
 
+// The status JSON literal in control.rs is large.
+#![recursion_limit = "256"]
+
 #[cfg(target_os = "linux")]
 mod config;
 #[cfg(target_os = "linux")]

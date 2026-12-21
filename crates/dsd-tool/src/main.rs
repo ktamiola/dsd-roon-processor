@@ -107,6 +107,9 @@ enum Cmd {
         profile: PathBuf,
         #[arg(long, default_value_t = 44100)]
         rate: u32,
+        /// Report every supported input rate (44.1k..384k) in one JSON object.
+        #[arg(long, default_value_t = false)]
+        all_rates: bool,
     },
 }
 
@@ -172,8 +175,41 @@ fn build_cfg(
         modulator,
         room,
         dither_bits: 24,
+        pcm_noise_shaping: true,
+        pcm_mult: 8,
         conv_block: 1024,
     })
+}
+
+/// One rate's worth of `filters` report.
+fn filters_report_for(profile_dir: &PathBuf, rate: u32) -> serde_json::Value {
+    match RoomProfile::load(profile_dir, rate) {
+        Ok(p) => {
+            let fir = |info: &Option<dsp_core::rew::FirInfo>| match info {
+                Some(i) => serde_json::json!({
+                    "file": i.file,
+                    "file_rate": i.file_rate,
+                    "taps": i.taps,
+                    "resampled": i.resampled,
+                    "peak_ms": (i.peak_ms * 100.0).round() / 100.0,
+                }),
+                None => serde_json::Value::Null,
+            };
+            serde_json::json!({
+                "ok": true,
+                "fir_l": fir(&p.fir_info_l),
+                "fir_r": fir(&p.fir_info_r),
+                "peq_l_bands": p.peq_l.len(),
+                "peq_r_bands": p.peq_r.len(),
+                "peq_l_src": p.peq_src_l,
+                "peq_r_src": p.peq_src_r,
+                "peak_gain_db": (p.peak_gain_db(rate as f64) * 100.0).round() / 100.0,
+                "headroom_db": (p.headroom_db * 100.0).round() / 100.0,
+                "notes": p.notes,
+            })
+        }
+        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -354,17 +390,25 @@ fn main() -> anyhow::Result<()> {
                 labels,
             )?;
         }
-        Cmd::Filters { profile, rate } => {
-            let p = RoomProfile::load(&profile, rate)?;
-            let report = serde_json::json!({
-                "name": p.name,
-                "peq_bands": p.peq.len(),
-                "fir_l_taps": p.fir_l.as_ref().map(|v| v.len()),
-                "fir_r_taps": p.fir_r.as_ref().map(|v| v.len()),
-                "peak_gain_db": p.peak_gain_db(rate as f64),
-                "headroom_db": p.headroom_db,
-                "notes": p.notes,
-            });
+        Cmd::Filters {
+            profile,
+            rate,
+            all_rates,
+        } => {
+            let name = profile
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "profile".into());
+            let rates: Vec<u32> = if all_rates {
+                dsp_core::rates::SUPPORTED_INPUT_RATES.to_vec()
+            } else {
+                vec![rate]
+            };
+            let mut by_rate = serde_json::Map::new();
+            for r in rates {
+                by_rate.insert(r.to_string(), filters_report_for(&profile, r));
+            }
+            let report = serde_json::json!({ "name": name, "rates": by_rate });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
     }

@@ -15,7 +15,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub enum OutputStream {
     Dsd { l: Consumer<u8>, r: Consumer<u8> },
@@ -37,13 +37,16 @@ pub enum OutputMsg {
 }
 
 /// Spawn the persistent output thread. It owns the DAC and the loopback
-/// rate-shift control (clock sync PI).
+/// rate-shift control (clock sync PI). `keep_open` mirrors the
+/// keep_dac_open setting: when false, the DAC is released after ~30 s idle
+/// so the MA3 is free for other inputs.
 pub fn spawn_output(
     cfg: Arc<Config>,
     metrics: Arc<Metrics>,
     rx: mpsc::Receiver<OutputMsg>,
     initial_rate: u32,
     initial_dop: bool,
+    keep_open: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("output".into())
@@ -53,7 +56,7 @@ pub fn spawn_output(
                 Some(cfg.threads.io_core),
                 cfg.threads.rt.then_some(74),
             );
-            output_main(cfg, metrics, rx, initial_rate, initial_dop);
+            output_main(cfg, metrics, rx, initial_rate, initial_dop, keep_open);
         })
         .expect("spawn output")
 }
@@ -149,6 +152,7 @@ fn output_main(
     rx: mpsc::Receiver<OutputMsg>,
     initial_rate: u32,
     initial_dop: bool,
+    keep_open: Arc<AtomicBool>,
 ) {
     let mut packer = DopPacker::new();
     let mut frame_buf: Vec<i32> = Vec::with_capacity(16384);
@@ -173,10 +177,26 @@ fn output_main(
     let mut active: Option<OutputSpec> = None;
     let mut prefilling = true;
     let mut last_iter = Instant::now();
+    // DAC idle-release state (keep_dac_open = false).
+    let mut idle_since = Instant::now();
+    let mut released = false;
+    const RELEASE_AFTER: Duration = Duration::from_secs(30);
 
     'outer: loop {
-        // Drain control messages.
-        while let Ok(msg) = rx.try_recv() {
+        // Collect control messages: blocking (with timeout) while parked with
+        // the DAC released, non-blocking otherwise.
+        let mut msgs: Vec<OutputMsg> = Vec::new();
+        if released && active.is_none() {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(m) => msgs.push(m),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
+            }
+        }
+        while let Ok(m) = rx.try_recv() {
+            msgs.push(m);
+        }
+        for msg in msgs {
             match msg {
                 OutputMsg::Quit => break 'outer,
                 OutputMsg::Idle { dac_rate, dop } => {
@@ -201,8 +221,28 @@ fn output_main(
                     pi.reset();
                     prefilling = true;
                     active = Some(spec);
+                    released = false;
+                    idle_since = Instant::now();
                 }
             }
+        }
+
+        // Idle DAC release: with keep_dac_open off, free the MA3 after 30 s
+        // of silence so its other inputs become selectable.
+        if active.is_some() {
+            idle_since = Instant::now();
+            released = false;
+        } else if keep_open.load(Ordering::Relaxed) {
+            released = false;
+        } else if idle_since.elapsed() >= RELEASE_AFTER {
+            if dac.take().is_some() {
+                tracing::info!("DAC released after idle timeout (keep_dac_open off)");
+            }
+            if !released {
+                released = true;
+                metrics.queued_frames.store(0, Ordering::Relaxed);
+            }
+            continue 'outer; // parked: loop back to the blocking receive
         }
 
         // (Re)open the DAC as needed.
@@ -284,6 +324,7 @@ fn output_main(
         if session_over {
             tracing::info!("output: stream ended");
             active = None;
+            idle_since = Instant::now();
             if let Some(c) = &ctl {
                 let _ = c.set_rate_shift(100_000);
                 metrics.rate_shift.store(100_000, Ordering::Relaxed);
@@ -484,6 +525,7 @@ impl Session {
             }))
             .map_err(|_| anyhow::anyhow!("output thread gone"))?;
 
+        metrics.reset_busy_peaks();
         metrics.sessions.fetch_add(1, Ordering::Relaxed);
         metrics.fs_in.store(fs_in, Ordering::Relaxed);
         metrics.out_rate.store(
@@ -735,6 +777,9 @@ fn sdm_thread_dsd(
     let mut busy = BusyMeter::new(2 + ch);
     let mut inbuf = Vec::with_capacity(8192);
     let mut bytes = Vec::with_capacity(1 << 17);
+    // Session-cumulative counters from the modulator: publish deltas so both
+    // channels add up and counts survive across sessions (until reset).
+    let mut last_m = dsp_core::sdm::SdmMetrics::default();
     loop {
         let n = mid.slots();
         if n == 0 {
@@ -758,9 +803,16 @@ fn sdm_thread_dsd(
         busy.add_busy(t0.elapsed());
         busy.maybe_publish(&metrics);
         if let Some(m) = back.sdm_metrics() {
-            metrics.sdm_overloads.store(m.overloads, Ordering::Relaxed);
-            metrics.sdm_resets.store(m.resets, Ordering::Relaxed);
-            metrics.limited.store(m.limited, Ordering::Relaxed);
+            metrics
+                .sdm_overloads
+                .fetch_add(m.overloads.saturating_sub(last_m.overloads), Ordering::Relaxed);
+            metrics
+                .sdm_resets
+                .fetch_add(m.resets.saturating_sub(last_m.resets), Ordering::Relaxed);
+            metrics
+                .limited
+                .fetch_add(m.limited.saturating_sub(last_m.limited), Ordering::Relaxed);
+            last_m = m;
         }
         let mut off = 0;
         while off < bytes.len() {
@@ -805,6 +857,8 @@ fn sdm_thread_pcm(
     let mut busy = BusyMeter::new(2 + ch);
     let mut inbuf = Vec::with_capacity(8192);
     let mut samples = Vec::with_capacity(8192);
+    // Dither clip counter is session-cumulative: publish deltas.
+    let mut last_clips = 0u64;
     loop {
         let n = mid.slots();
         if n == 0 {
@@ -835,6 +889,12 @@ fn sdm_thread_pcm(
         }
         busy.add_busy(t0.elapsed());
         busy.maybe_publish(&metrics);
+        if let Some(c) = back.as_ref().and_then(|b| b.pcm_clips()) {
+            metrics
+                .pcm_clips
+                .fetch_add(c.saturating_sub(last_clips), Ordering::Relaxed);
+            last_clips = c;
+        }
         let mut off = 0;
         while off < samples.len() {
             let free = out.slots();

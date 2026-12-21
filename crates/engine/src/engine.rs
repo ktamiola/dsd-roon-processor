@@ -1,15 +1,17 @@
 //! Supervisor: watches the loopback cable state and the runtime settings,
-//! builds/tears down DSP sessions, owns the persistent output thread.
+//! builds/tears down DSP sessions, owns the persistent output thread and
+//! writes the engine event log (from this non-realtime thread only).
 
-use crate::config::{self, Config, RuntimeSettings};
+use crate::config::{self, Config, HeadroomMode, RuntimeSettings};
 use crate::control;
 use crate::loopback::{CaptureFormat, LoopbackCtl, SlaveState};
-use crate::metrics::{EngineState, Metrics};
+use crate::metrics::{now_epoch, EngineState, Metrics};
 use crate::rt;
 use crate::session::{OutputMsg, Session};
 use dsp_core::pipeline::{ChainConfig, OutputMode};
 use dsp_core::rew::RoomProfile;
 use dsp_core::sdm::ModulatorDef;
+use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,17 +27,96 @@ pub struct Shared {
     pub settings: Mutex<RuntimeSettings>,
     pub gen: AtomicU64,
     pub metrics: Arc<Metrics>,
+    /// Mirror of settings.keep_dac_open for the output thread.
+    pub keep_open: Arc<AtomicBool>,
 }
 
 fn dac_rate_for(settings: &RuntimeSettings, fs_in: u32) -> (u32, bool) {
+    let fs = if fs_in == 0 { 44_100 } else { fs_in };
     match settings.mode {
         OutputMode::Dsd64 => (176_400, true),
         OutputMode::Dsd128 => (352_800, true),
         OutputMode::Pcm => (
-            dsp_core::rates::stage1_target(if fs_in == 0 { 44_100 } else { fs_in }, true),
+            dsp_core::rates::stage1_target(fs, true, settings.pcm_rate.mult()),
             false,
         ),
-        OutputMode::Passthrough => (if fs_in == 0 { 44_100 } else { fs_in }, false),
+        OutputMode::Passthrough => (fs, false),
+    }
+}
+
+/// Dropout and signal counters watched for event generation.
+struct CounterWatch {
+    last: [u64; 8],
+    /// Open coalescing slots: (event seq, accumulated count, last bump).
+    open: [Option<(u64, u64, Instant)>; 8],
+}
+
+const WATCHED: [(&str, &str); 8] = [
+    // (counter name, event kind)
+    ("DAC xruns", "dropout"),
+    ("capture overruns", "dropout"),
+    ("ring underruns", "dropout"),
+    ("capture drops", "dropout"),
+    ("modulator resets", "dropout"),
+    ("modulator overloads", "signal"),
+    ("limiter hits", "signal"),
+    ("PCM clips", "signal"),
+];
+
+impl CounterWatch {
+    fn snapshot(m: &Metrics) -> [u64; 8] {
+        [
+            m.out_xruns.load(Ordering::Relaxed),
+            m.cap_overruns.load(Ordering::Relaxed),
+            m.ring_underruns.load(Ordering::Relaxed),
+            m.drops.load(Ordering::Relaxed),
+            m.sdm_resets.load(Ordering::Relaxed),
+            m.sdm_overloads.load(Ordering::Relaxed),
+            m.limited.load(Ordering::Relaxed),
+            m.pcm_clips.load(Ordering::Relaxed),
+        ]
+    }
+
+    fn new(m: &Metrics) -> Self {
+        Self {
+            last: Self::snapshot(m),
+            open: Default::default(),
+        }
+    }
+
+    /// Diff the counters and emit/coalesce events. Context describes the
+    /// running configuration so later analysis knows what was playing.
+    fn poll(&mut self, m: &Metrics, context: &str) {
+        let now = Self::snapshot(m);
+        for i in 0..8 {
+            let cur = now[i];
+            let prev = self.last[i];
+            // A reset (counter went backwards) just re-bases the watch.
+            let delta = cur.saturating_sub(prev);
+            if delta > 0 {
+                let (name, kind) = WATCHED[i];
+                // Coalesce into an open event bumped within the last minute.
+                if let Some((seq, count, at)) = self.open[i] {
+                    if at.elapsed() < Duration::from_secs(60) {
+                        let total = count + delta;
+                        let msg = format!("{total} {name}{context}");
+                        if m.events.amend(seq, Some(msg), delta) {
+                            self.open[i] = Some((seq, total, Instant::now()));
+                            self.last[i] = cur;
+                            continue;
+                        }
+                    }
+                }
+                let msg = format!("{delta} {name}{context}");
+                let seq = m.events.push(kind, msg);
+                self.open[i] = Some((seq, delta, Instant::now()));
+            } else if let Some((_, _, at)) = self.open[i] {
+                if at.elapsed() >= Duration::from_secs(60) {
+                    self.open[i] = None;
+                }
+            }
+            self.last[i] = cur;
+        }
     }
 }
 
@@ -86,28 +167,89 @@ pub fn run() -> anyhow::Result<()> {
     rt::pin_to_core(cfg.threads.io_core);
 
     let metrics = Arc::new(Metrics::default());
+    metrics.started_at.store(now_epoch(), Ordering::Relaxed);
+    metrics.counters_since.store(now_epoch(), Ordering::Relaxed);
+    let keep_open = Arc::new(AtomicBool::new(settings.keep_dac_open));
     let shared = Arc::new(Shared {
         cfg: cfg.clone(),
         settings: Mutex::new(settings.clone()),
         gen: AtomicU64::new(0),
         metrics: metrics.clone(),
+        keep_open: keep_open.clone(),
     });
 
     control::spawn(shared.clone())?;
 
     let (out_tx, out_rx) = mpsc::channel::<OutputMsg>();
     let (idle_rate, idle_dop) = dac_rate_for(&settings, 0);
-    let out_handle = crate::session::spawn_output(cfg.clone(), metrics.clone(), out_rx, idle_rate, idle_dop);
+    let out_handle = crate::session::spawn_output(
+        cfg.clone(),
+        metrics.clone(),
+        out_rx,
+        idle_rate,
+        idle_dop,
+        keep_open.clone(),
+    );
+
+    let (kern, kern_src) = control::effective_kernels(&settings);
+    metrics.events.push(
+        "engine",
+        format!(
+            "dsd-engine {} started ({} mode, {} filter, kernels {} from {})",
+            env!("CARGO_PKG_VERSION"),
+            settings.mode.id(),
+            settings.filter.id(),
+            kern,
+            kern_src
+        ),
+    );
 
     let ctl = LoopbackCtl::new(&cfg.devices.loopback_ctl, cfg.devices.loopback_cable)?;
     let mut session: Option<Session> = None;
+    let mut session_started: Option<Instant> = None;
     let mut session_gen = 0u64;
     let mut last_slave: Option<SlaveState> = None;
     let mut last_build_fail = Instant::now() - Duration::from_secs(60);
+    // Coalescing slot for repeated build failures (retried every second
+    // while the stream stays up): (event seq, message, last bump).
+    let mut open_error: Option<(u64, String, Instant)> = None;
+    let mut watch = CounterWatch::new(&metrics);
+    let mut last_watch = Instant::now();
 
     tracing::info!("supervisor running");
     while !SHUTDOWN.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
+
+        // Counter diffing -> coalesced events, every ~250 ms.
+        if last_watch.elapsed() >= Duration::from_millis(250) {
+            last_watch = Instant::now();
+            let context = {
+                let st = shared.settings.lock().unwrap();
+                if session.is_some() {
+                    let fs = metrics.fs_in.load(Ordering::Relaxed);
+                    let rc = if st.rc_profile == "off" {
+                        String::new()
+                    } else {
+                        format!(", rc {}", st.rc_profile)
+                    };
+                    format!(
+                        " ({} kHz -> {}, {}{}{})",
+                        fs as f64 / 1000.0,
+                        st.mode.id(),
+                        st.filter.id(),
+                        if st.mode.is_dsd() {
+                            format!(", {}", st.modulator)
+                        } else {
+                            String::new()
+                        },
+                        rc
+                    )
+                } else {
+                    " (idle)".to_string()
+                }
+            };
+            watch.poll(&metrics, &context);
+        }
 
         let slave = match ctl.slave_state() {
             Ok(s) => s,
@@ -122,14 +264,55 @@ pub fn run() -> anyhow::Result<()> {
             let failed = s.failed.load(Ordering::Relaxed);
             let rate_changed = slave.active && slave.rate != s.fs_in;
             if !slave.active || failed || rate_changed || gen != session_gen {
+                let reason = if failed {
+                    "session failed"
+                } else if rate_changed {
+                    "rate change"
+                } else if gen != session_gen {
+                    "settings change"
+                } else {
+                    "stream ended"
+                };
                 metrics.set_state(EngineState::Draining);
                 tracing::info!(
                     "stopping session (active={}, failed={failed}, rate_changed={rate_changed}, settings_changed={})",
                     slave.active,
                     gen != session_gen
                 );
-                session.take().unwrap().stop();
+                let stopped = session.take().unwrap();
+                let fs_in = stopped.fs_in;
+                let mode = stopped.mode;
+                stopped.stop();
                 metrics.set_state(EngineState::Idle);
+                let duration_s = session_started
+                    .take()
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                let last = {
+                    let mut info = metrics
+                        .session_info
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| json!({}));
+                    if let Some(o) = info.as_object_mut() {
+                        o.insert("ended_at".into(), json!(now_epoch()));
+                        o.insert("duration_s".into(), json!(duration_s));
+                        o.insert("reason".into(), json!(reason));
+                    }
+                    info
+                };
+                *metrics.last_session.lock().unwrap() = Some(last);
+                metrics.events.push(
+                    "session",
+                    format!(
+                        "session ended after {} ({} kHz -> {}, {})",
+                        human_duration(duration_s),
+                        fs_in as f64 / 1000.0,
+                        mode.id(),
+                        reason
+                    ),
+                );
                 // Keep the idle silence format in sync with current settings.
                 let st = shared.settings.lock().unwrap().clone();
                 let (r, dop) = dac_rate_for(&st, 0);
@@ -143,11 +326,67 @@ pub fn run() -> anyhow::Result<()> {
             match build_session(&cfg, &metrics, &st, &slave, &out_tx) {
                 Ok(s) => {
                     metrics.set_state(EngineState::Running);
+                    *metrics.last_error.lock().unwrap() = None;
+                    open_error = None;
+                    session_started = Some(Instant::now());
+                    let rc_desc = if st.rc_profile == "off" {
+                        "rc off".to_string()
+                    } else if st.rc_bypass {
+                        format!("rc {} (A/B bypass)", st.rc_profile)
+                    } else {
+                        format!("rc {}", st.rc_profile)
+                    };
+                    let (kern, _) = control::effective_kernels(&st);
+                    *metrics.session_info.lock().unwrap() = Some(json!({
+                        "started_at": now_epoch(),
+                        "fs_in": s.fs_in,
+                        "mode": st.mode.id(),
+                        "filter": st.filter.id(),
+                        "modulator": if st.mode.is_dsd() { Some(st.modulator.clone()) } else { None },
+                        "rc_profile": st.rc_profile,
+                        "rc_bypass": st.rc_bypass,
+                        "kernels": kern,
+                    }));
+                    metrics.events.push(
+                        "session",
+                        format!(
+                            "session started: {} kHz -> {} ({}, {}{})",
+                            s.fs_in as f64 / 1000.0,
+                            st.mode.id(),
+                            st.filter.id(),
+                            if st.mode.is_dsd() {
+                                format!("{}, ", st.modulator)
+                            } else {
+                                String::new()
+                            },
+                            rc_desc
+                        ),
+                    );
                     session = Some(s);
                     session_gen = gen;
                 }
                 Err(e) => {
                     tracing::error!("session build failed: {e}");
+                    *metrics.last_error.lock().unwrap() = Some(e.to_string());
+                    let msg = format!("session build failed: {e}");
+                    // The build retries every second while the stream stays
+                    // up: coalesce identical failures into one event.
+                    let coalesced = match &open_error {
+                        Some((seq, prev, at))
+                            if *prev == msg && at.elapsed() < Duration::from_secs(60) =>
+                        {
+                            metrics.events.amend(*seq, None, 1)
+                        }
+                        _ => false,
+                    };
+                    if coalesced {
+                        if let Some((_, _, at)) = open_error.as_mut() {
+                            *at = Instant::now();
+                        }
+                    } else {
+                        let seq = metrics.events.push("error", msg.clone());
+                        open_error = Some((seq, msg, Instant::now()));
+                    }
                     last_build_fail = Instant::now();
                 }
             }
@@ -163,6 +402,16 @@ pub fn run() -> anyhow::Result<()> {
     let _ = out_handle.join();
     let _ = std::fs::remove_file(&cfg.control.socket);
     Ok(())
+}
+
+fn human_duration(s: u64) -> String {
+    if s >= 3600 {
+        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
+    } else if s >= 60 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
 }
 
 fn build_session(
@@ -192,6 +441,15 @@ fn build_session(
         slave.rate
     );
 
+    // Kernel selection for this session (env DSD_KERNELS wins; set_mode is
+    // honoured by every chain constructed after this call).
+    let (kern, kern_src) = control::effective_kernels(st);
+    if kern_src == "settings" {
+        if let Some(m) = dsp_core::simd::KernelMode::from_id(kern) {
+            dsp_core::simd::set_mode(m);
+        }
+    }
+
     let modulator = if st.mode.is_dsd() {
         let defs = ModulatorDef::load_dir(&cfg.modulator.dir)?;
         let def = defs
@@ -208,21 +466,66 @@ fn build_session(
         None
     };
 
-    let room = if st.rc_profile != "off" && st.rc_profile != "bypass" && st.mode != OutputMode::Passthrough {
+    let room = if st.rc_profile != "off" && st.mode != OutputMode::Passthrough {
         match RoomProfile::load(&cfg.room_correction.dir.join(&st.rc_profile), slave.rate) {
-            Ok(p) => {
+            Ok(mut p) => {
+                let auto_headroom = p.headroom_db;
+                let peak_gain = p.peak_gain_db(slave.rate as f64);
+                let mut clip_risk = false;
+                if st.rc_headroom_mode == HeadroomMode::Manual {
+                    p.headroom_db = st.rc_headroom_db.clamp(-24.0, 0.0);
+                    // Boosts above the manual headroom can clip/limit.
+                    clip_risk = peak_gain + p.headroom_db > 0.05;
+                    if clip_risk {
+                        p.notes.push(format!(
+                            "manual headroom {:.1} dB is less than the profile's peak boost {:.1} dB: peaks may clip or hit the limiter",
+                            p.headroom_db, peak_gain
+                        ));
+                    }
+                }
+                if st.rc_bypass {
+                    p.strip_correction();
+                }
                 tracing::info!(
-                    "room profile {}: {} PEQ bands, FIR L {:?} R {:?}, headroom {:.1} dB",
+                    "room profile {}: {}/{} PEQ bands, FIR L {:?} R {:?}, headroom {:.1} dB (auto {:.1}){}",
                     p.name,
-                    p.peq.len(),
+                    p.peq_l.len(),
+                    p.peq_r.len(),
                     p.fir_l.as_ref().map(|v| v.len()),
                     p.fir_r.as_ref().map(|v| v.len()),
-                    p.headroom_db
+                    p.headroom_db,
+                    auto_headroom,
+                    if st.rc_bypass { " [A/B bypass]" } else { "" }
                 );
                 *metrics.notes.lock().unwrap() = p.notes.clone();
                 metrics
                     .headroom_cdb
                     .store((p.headroom_db * 100.0) as i64, Ordering::Relaxed);
+                let fir = |i: &Option<dsp_core::rew::FirInfo>| match i {
+                    Some(i) => json!({
+                        "file": i.file,
+                        "file_rate": i.file_rate,
+                        "taps": i.taps,
+                        "resampled": i.resampled,
+                        "peak_ms": (i.peak_ms * 100.0).round() / 100.0,
+                    }),
+                    None => serde_json::Value::Null,
+                };
+                *metrics.rc_info.lock().unwrap() = json!({
+                    "profile": p.name,
+                    "bypass": st.rc_bypass,
+                    "rate": slave.rate,
+                    "applied_headroom_db": (p.headroom_db * 100.0).round() / 100.0,
+                    "auto_headroom_db": (auto_headroom * 100.0).round() / 100.0,
+                    "peak_gain_db": (peak_gain * 100.0).round() / 100.0,
+                    "clip_risk": clip_risk,
+                    "peq_l_bands": p.peq_l.len(),
+                    "peq_r_bands": p.peq_r.len(),
+                    "peq_l_src": p.peq_src_l,
+                    "peq_r_src": p.peq_src_r,
+                    "fir_l": fir(&p.fir_info_l),
+                    "fir_r": fir(&p.fir_info_r),
+                });
                 Some(p)
             }
             Err(e) => {
@@ -232,6 +535,7 @@ fn build_session(
     } else {
         metrics.headroom_cdb.store(0, Ordering::Relaxed);
         metrics.notes.lock().unwrap().clear();
+        *metrics.rc_info.lock().unwrap() = serde_json::Value::Null;
         None
     };
 
@@ -243,17 +547,21 @@ fn build_session(
         pcm_headroom_db: st.pcm_headroom_db,
         modulator,
         room,
-        dither_bits: cfg.pcm.dither_bits,
+        dither_bits: st.pcm_dither_bits,
+        pcm_noise_shaping: st.pcm_noise_shaping,
+        pcm_mult: st.pcm_rate.mult(),
         conv_block: 1024,
     };
     tracing::info!(
-        "starting session: {} Hz {} -> {} ({}, {}, rc {})",
+        "starting session: {} Hz {} -> {} ({}, {}, rc {}{}, kernels {})",
         slave.rate,
         format.name(),
         st.mode.id(),
         st.filter.id(),
         st.modulator,
-        st.rc_profile
+        st.rc_profile,
+        if st.rc_bypass { " bypass" } else { "" },
+        kern,
     );
     Session::start(cfg, metrics, chain_cfg, format, out_tx)
 }

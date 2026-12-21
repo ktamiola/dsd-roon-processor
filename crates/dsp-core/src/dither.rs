@@ -1,5 +1,6 @@
-//! TPDF dither with 2nd-order noise shaping for the PCM output path.
-//! Quantizes f64 in [-1, 1) to 24-bit samples carried left-justified in i32.
+//! TPDF dither with optional 2nd-order noise shaping for the PCM output path.
+//! Quantizes f64 in [-1, 1) to `bits`-bit samples carried left-justified in
+//! i32 (ALSA S32_LE).
 
 pub struct Pcg32 {
     state: u64,
@@ -34,7 +35,7 @@ impl Pcg32 {
     }
 }
 
-/// TPDF dither + 2nd-order noise-shaped quantizer to `bits` (default 24).
+/// TPDF dither + optional 2nd-order noise-shaped quantizer to `bits`.
 pub struct TpdfDither {
     rng: Pcg32,
     e1: f64,
@@ -45,6 +46,10 @@ pub struct TpdfDither {
     inv_scale: f64,
     max_level: f64,
     shaped: bool,
+    /// Left-justify shift for i32 output (32 - bits).
+    shift: u32,
+    /// Samples that hit the full-scale clamp (digital clipping).
+    clips: u64,
 }
 
 impl TpdfDither {
@@ -59,6 +64,8 @@ impl TpdfDither {
             inv_scale: 1.0 / scale,
             max_level: scale - 1.0,
             shaped,
+            shift: 32 - bits,
+            clips: 0,
         }
     }
 
@@ -68,19 +75,28 @@ impl TpdfDither {
         // 2nd-order error feedback: NTF = (1 - z^-1)^2
         let w = if self.shaped { x + 2.0 * self.e1 - self.e2 } else { x };
         let d = self.rng.uniform() + self.rng.uniform() - 1.0; // TPDF +-1 LSB
-        let lvl = (w * self.scale + d).round().clamp(-self.scale, self.max_level);
+        let raw = (w * self.scale + d).round();
+        let lvl = raw.clamp(-self.scale, self.max_level);
+        if raw != lvl {
+            self.clips += 1;
+        }
         let y = lvl * self.inv_scale;
         self.e2 = self.e1;
         self.e1 = w - y;
         y
     }
 
-    /// Quantize into a left-justified 24-in-32 sample for ALSA S32_LE.
+    /// Quantize into a left-justified `bits`-in-32 sample for ALSA S32_LE.
     #[inline]
     pub fn quantize_i32(&mut self, x: f64) -> i32 {
         let y = self.quantize(x);
         let lvl = (y * self.scale) as i64;
-        ((lvl as i32) << 8).to_le() // 24-bit left-justified
+        ((lvl as i32) << self.shift).to_le()
+    }
+
+    /// Samples clamped at full scale so far (digital clipping indicator).
+    pub fn clips(&self) -> u64 {
+        self.clips
     }
 }
 
@@ -113,5 +129,49 @@ mod tests {
         let v = d.quantize_i32(0.5);
         assert_eq!(v & 0xff, 0, "low byte must be zero for 24-in-32");
         assert!(v > 0);
+    }
+
+    #[test]
+    fn i32_alignment_all_depths() {
+        for bits in [16u32, 20, 24] {
+            let mut d = TpdfDither::new(bits, true, 7);
+            let mask = (1i64 << (32 - bits)) as i32 - 1;
+            let mut peak = 0i32;
+            for i in 0..1000 {
+                let x = 0.9 * (2.0 * std::f64::consts::PI * 997.0 * i as f64 / 44_100.0).sin();
+                let v = d.quantize_i32(x);
+                assert_eq!(v & mask, 0, "{bits}-bit sample must be left-justified");
+                peak = peak.max(v);
+            }
+            // Full-scale usage: a 0.9 sine must reach the high bits.
+            assert!(peak > (0.5 * 2_147_483_647.0) as i32, "{bits}-bit peak {peak}");
+        }
+    }
+
+    #[test]
+    fn clip_counter_counts_overs() {
+        let mut d = TpdfDither::new(24, false, 3);
+        for _ in 0..100 {
+            d.quantize(0.5);
+        }
+        assert_eq!(d.clips(), 0);
+        for _ in 0..10 {
+            d.quantize(1.5);
+        }
+        assert_eq!(d.clips(), 10);
+    }
+
+    #[test]
+    fn unshaped_mode_has_no_feedback() {
+        // With shaping off the quantizer error must stay within +-1.5 LSB
+        // (TPDF dither only), and identical inputs with identical seeds give
+        // identical outputs regardless of history length.
+        let mut d = TpdfDither::new(16, false, 42);
+        let lsb = 1.0 / 32768.0;
+        for i in 0..10_000 {
+            let x = 0.7 * (2.0 * std::f64::consts::PI * 441.0 * i as f64 / 44_100.0).sin();
+            let y = d.quantize(x);
+            assert!((y - x).abs() < 1.5 * lsb, "err {} at {i}", y - x);
+        }
     }
 }

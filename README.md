@@ -48,13 +48,19 @@ branch-free AVX-512 trellis (bitonic keyed selection, states in registers).
 
 - `crates/dsp-core` - all DSP (filter design, polyphase resampling, halfband
   cascade, partitioned FFT convolution, sigma-delta modulators, DoP, dither,
-  REW import). Builds and tests on macOS and Linux. `cargo test --release`.
-- `crates/engine` - the `dsd-engine` daemon (Linux/ALSA).
-- `crates/dsd-tool` - offline render/analyze/bench/filters CLI.
+  REW import with per-channel PEQ). Builds and tests on macOS and Linux.
+  `cargo test --release`.
+- `crates/engine` - the `dsd-engine` daemon (Linux/ALSA) with an event log,
+  per-stage worst-window metering and a multi-key settings protocol.
+- `crates/dsd-tool` - offline render/analyze/bench/filters CLI
+  (`filters --all-rates` is the profile validator the extension uses).
 - `scripts/ntf_design.py` - designs the modulator NTFs (optimized zeros,
   H-inf-controlled Butterworth poles) and writes `modulators/*.toml`.
-- `roon-extension/` - Roon settings/status extension.
-- `deploy/` - config, systemd units, `deploy.sh`, `soak.py`.
+- `roon-extension/` - Roon settings/status extension, room-correction
+  importer (SMB inbox), performance/stability history and the dashboard.
+  `node --test test/` runs its suite.
+- `deploy/` - config, systemd units, `deploy.sh`, `setup-share.sh` (SMB
+  inbox), `soak.py`.
 
 ### Upsampling filters
 
@@ -104,12 +110,21 @@ floor any measurement near -100 dB.)
    Mark Levinson extension, max sample rate / bit depth at defaults
    (the loopback accepts up to 768 kHz, so everything passes bit-perfect).
 4. Settings → Extensions: both "DSD Engine" and the Mark Levinson extension
-   should be paired. The DSD Engine extension adds the settings page
-   (output mode, filter, modulator, room profile, levels) with a live
-   Performance section (processing speed, per-stage speeds, health counters)
-   and a status line like
-   `44.1 kHz -> PCM 352.8 kHz | sinc-long-lp | RC off | 17.3x | 0 xruns`.
-   The `17.3x` is the engine's processing-speed factor (the pipelined stage
+   should be paired. The DSD Engine settings page is organized into
+   sections: **Output** (mode; PCM rate 352.8/384 or 176.4/192 kHz, headroom,
+   dither word length and noise shaping; DSD modulation level; keep-DAC-open),
+   the annotated **Upsampling filter** and **Modulator** pickers (with SNR
+   and the speeds measured on this machine), **Room correction** (profile,
+   level-matched A/B bypass, automatic or manual headroom with a clip
+   warning, per-channel FIR/EQ details), **Add or update a correction
+   profile** (the guided SMB import below), live **Performance** and
+   **Stability** sections, **Manage profiles** (rename/delete to trash) and
+   **Advanced** (runtime DSP-kernel selection unless `DSD_KERNELS` pins it).
+   Rows appear and disappear with the selections (e.g. PCM-only rows), and
+   the open page refreshes itself every few seconds without touching
+   unsaved edits. The status line reads like
+   `44.1 kHz -> PCM 352.8 kHz | apodizing-mp | RC living-room | 296x | stable 3 d`.
+   The `296x` is the engine's processing-speed factor (the pipelined stage
    closest to its limit), the equivalent of Roon's own "Processing speed"
    in its signal-path popup — Roon does not let extensions add entries to
    that popup, so it lives here.
@@ -123,22 +138,33 @@ second; re-enable the direct MA-3 zone in Roon. Re-cutover: disable that zone,
 
 ## Room correction with REW
 
-1. In the DSD Engine extension settings set Room correction to **bypass**
-   (processing identical, correction off) and measure with REW + mic
-   (sweep playback through the Roon zone).
+1. Measure with REW + mic (sweep playback through the Roon zone). To check
+   the corrected result level-matched later, use the **Correction:
+   Bypassed (level-matched A/B)** toggle in the extension — it keeps the
+   profile's headroom applied, so A/B comparisons aren't biased by loudness.
 2. Design the correction in REW's EQ window.
 3. Export either/both:
-   - the parametric EQ as text ("Export filter settings as text") → one
-     `.txt`, applied to both channels;
-   - impulse responses as WAV per channel ("Export filter impulse response as
-     WAV", 32-bit float) at the rates you play (44.1/48/88.2/96/176.4/192 kHz).
-4. Copy onto the server under `/etc/dsd-engine/filters/<profile>/`, WAVs named
-   `<anything>_L_<rate>.wav` and `<anything>_R_<rate>.wav`. Any missing rate is
-   resampled at load from the nearest available one.
-5. Validate: `/opt/dsd-engine/bin/dsd-tool filters --profile /etc/dsd-engine/filters/<profile> --rate 44100`
-   (shows parsed bands, FIR taps, peak gain and the automatic headroom).
-6. Select the profile in the extension; headroom is applied automatically from
-   the profile's peak boost. Re-measure to confirm.
+   - the parametric EQ as text ("Export filter settings as text") — one
+     `.txt` for both channels, or separate files with L/R in the name;
+   - impulse responses as WAV ("Export filter impulse response as WAV",
+     32-bit float) at the rates you play — mono per channel (L/R in the
+     name) or stereo files. Any missing rate is resampled at load from the
+     nearest available one.
+4. In Finder press **Cmd+K** and open `smb://<server-ip>/dsd-inbox`
+   (guest, home LAN only). Drop the exports there — as a folder, loose
+   files, or a Roon-style convolution ZIP (convolver `.cfg` + WAV/.dbl/.pcm;
+   stereo-matrix and crossover cfgs are rejected with a reason).
+5. Open Settings → Extensions → DSD Engine → **Add or update a correction
+   profile**: the drop is listed with per-file details, channels without an
+   L/R marker get a picker, and the staged profile is validated with the
+   engine's own loader at every input rate (taps, peak gain, automatic
+   headroom). Name it and choose **Import on Save** (optionally switching
+   to it). Sources are archived to `dsd-inbox/Imported/`.
+6. Headroom is applied automatically from the profile's peak boost, or set
+   it to Manual (the page warns when boosts could clip). Re-measure to
+   confirm. The `dsd-profiles` share shows the installed profiles
+   read-only; `dsd-tool filters --profile <dir> --all-rates` is the same
+   validation from a shell.
 
 ## Now-playing display
 
@@ -160,15 +186,42 @@ path the MA3 panel shows input/rate/volume only. Two ways to see the title:
 - **Roon Displays** (native): Settings -> Displays in Roon shows now-playing
   with artwork on any Chromecast or web browser.
 
+## Performance and stability reporting
+
+- The **Performance** section in the settings page shows the live
+  processing speed with the worst 0.5 s window and the bottleneck stage,
+  per-stage L/R speeds, a one-hour speed sparkline, per-core CPU load and
+  CPU temperature, buffer fill, clock trim and the active kernel mode.
+  While idle it shows the last session instead.
+- The **Stability** section gives a verdict ("stable — no dropouts for
+  3 d 4 h"), the dropout counters (DAC xruns, ring underruns, capture
+  overruns, drops, modulator resets), signal-quality counters kept separate
+  (modulator overloads, limiter hits, PCM clips), dropout counts for the
+  last hour/24 h, and the last engine events with timestamps (sessions,
+  setting changes, errors — coalesced, with the playing configuration in
+  the message). **Reset health counters** starts a fresh record.
+- The extension samples the engine every 2 s and keeps 7 days of history
+  plus the event log in `/var/lib/dsd-engine/extension/history.json`, so
+  the record survives engine and extension restarts. Speeds measured per
+  configuration annotate the filter/modulator dropdowns.
+
 ## Operations
 
 - Status: `systemctl status dsd-engine`, logs in `journalctl -u dsd-engine`.
 - Control socket (what the extension uses):
   `echo '{"cmd":"status"}' | socat - UNIX:/run/dsd-engine/control.sock`
-  Commands: `status`, `list`, `{"cmd":"set","key":"mode","value":"dsd64"}`,
-  `subscribe`. Settings persist in `/var/lib/dsd-engine/state.json`.
-- Deploy after changes: `deploy/deploy.sh` (rsync → build on the server with
-  `-C target-cpu=znver4` → run tests → install → restart).
+  Commands: `status`, `list`, `events` (since a sequence number),
+  `{"cmd":"set","key":"mode","value":"dsd64"}` or
+  `{"cmd":"set","values":{...}}` (several keys, one pipeline rebuild),
+  `reset_counters`, `reload`, `subscribe`, `levels`. Settings persist in
+  `/var/lib/dsd-engine/state.json`.
+- LAN API on the dashboard port: `GET /api/layout.json` (the settings page
+  as JSON, for diagnostics) and `POST /api/save {"values":{...}}` (same
+  code path as Save in Roon).
+- Deploy after changes: `deploy/deploy.sh [host] [--force]` (rsync → build
+  on the server with `-C target-cpu=znver4` → Rust + node tests → install
+  engine, tool and extension → restart; the engine restart waits for idle
+  unless `--force`). One-time SMB inbox setup: `sudo deploy/setup-share.sh`.
 - Kernel rollback without a rebuild: add `Environment=DSD_KERNELS=scalar`
   (original code) or `exact` (byte-identical SIMD only) to
   `dsd-engine.service`; `DSD_EF_ASM=0` disables just the asm modulator block.
@@ -191,7 +244,13 @@ path the MA3 panel shows input/rate/volume only. Two ways to see the title:
 - `/etc/dsd-engine/engine.toml` - config (devices, cores, clock PI, ALSA)
 - `/etc/dsd-engine/modulators/*.toml` - NTF coefficient files
 - `/etc/dsd-engine/filters/<profile>/` - room correction profiles
+  (`.trash/` holds deleted/replaced ones; `.staging-*` is the importer)
+- `/srv/dsd-engine/inbox/` - the SMB drop folder (`dsd-inbox` share;
+  imported sources are archived into `Imported/`)
 - `/var/lib/dsd-engine/state.json` - runtime settings (from the extension)
+- `/var/lib/dsd-engine/extension/history.json` - performance/stability
+  history and the mirrored event log
+- `/etc/samba/smb.conf` - the two guest shares, LAN-restricted
 - `/etc/modprobe.d/dsd-engine.conf` - snd-aloop (index 2, pcm_notify)
 - `/etc/udev/rules.d/89-dsd-engine.rules` - PulseAudio ignores both cards
 - units: `dsd-engine.service`, `roon-extension-dsd-engine.service`

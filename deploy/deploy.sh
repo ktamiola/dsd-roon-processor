@@ -1,15 +1,31 @@
 #!/usr/bin/env bash
-# Deploy the DSD Roon processor to the Roon server.
-# Usage: deploy/deploy.sh [host]   (default host: roon)
+# Deploy the DSD Roon processor to the Roon server: engine + dsd-tool +
+# modulators + Roon extension (settings/import/dashboard).
+#
+# Usage: deploy/deploy.sh [host] [--force]
+#   host     ssh host (default: roon)
+#   --force  restart the engine even while a session is playing
+#
+# The engine restart interrupts playback for ~2 s, so by default we wait
+# (up to 90 s) for the engine to go idle first. The extension restart never
+# touches audio.
 set -euo pipefail
 
-HOST="${1:-roon}"
+HOST="roon"
+FORCE=0
+for a in "$@"; do
+  case "$a" in
+    --force) FORCE=1 ;;
+    *) HOST="$a" ;;
+  esac
+done
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 REMOTE_DIR="dsd-roon-processor"
 
 echo "=== rsync sources to $HOST:$REMOTE_DIR"
 rsync -a --delete \
   --exclude target --exclude .venv --exclude .git --exclude node_modules \
+  --exclude __pycache__ \
   "$SRC_DIR/" "$HOST:$REMOTE_DIR/"
 
 echo "=== build on the server (znver4)"
@@ -17,8 +33,12 @@ ssh "$HOST" "source ~/.cargo/env && cd $REMOTE_DIR && \
   RUSTFLAGS='-C target-cpu=znver4' cargo build --release -p engine -p dsd-tool && \
   RUSTFLAGS='-C target-cpu=znver4' cargo test --release -p dsp-core 2>&1 | tail -3"
 
+echo "=== node tests on the server"
+ssh "$HOST" "cd $REMOTE_DIR/roon-extension && \
+  DSD_TOOL=../target/release/dsd-tool /opt/roon-extension-dsd-engine/node/bin/node --test test/ 2>&1 | tail -4"
+
 echo "=== install"
-ssh "$HOST" "cd $REMOTE_DIR && sudo -n bash -s" <<'INSTALL'
+ssh "$HOST" "cd $REMOTE_DIR && sudo -n env FORCE=$FORCE bash -s" <<'INSTALL'
 set -euo pipefail
 install -d /opt/dsd-engine/bin /etc/dsd-engine/modulators /etc/dsd-engine/filters
 install -m755 target/release/dsd-engine target/release/dsd-tool deploy/soak.py /opt/dsd-engine/bin/
@@ -28,12 +48,45 @@ if [ ! -f /etc/dsd-engine/engine.toml ]; then
   install -m644 deploy/engine.toml /etc/dsd-engine/engine.toml
 fi
 install -m644 deploy/dsd-engine.service /etc/systemd/system/dsd-engine.service
+install -m644 deploy/roon-extension-dsd-engine.service /etc/systemd/system/roon-extension-dsd-engine.service
 chown -R dsdengine:audio /etc/dsd-engine
+
+# Extension app: keep config.json (pairing token) and node_modules.
+install -d /opt/roon-extension-dsd-engine/app/lib/formats
+install -m644 roon-extension/app.js roon-extension/package.json roon-extension/dashboard.html /opt/roon-extension-dsd-engine/app/
+install -m644 roon-extension/lib/*.js /opt/roon-extension-dsd-engine/app/lib/
+install -m644 roon-extension/lib/formats/*.js /opt/roon-extension-dsd-engine/app/lib/formats/
+chown -R dsdengine:audio /opt/roon-extension-dsd-engine/app
+
+# Extension state dir + inbox (also created by setup-share.sh).
+install -d -o dsdengine -g audio /var/lib/dsd-engine/extension
+install -d -o dsdengine -g audio -m 2775 /srv/dsd-engine /srv/dsd-engine/inbox /srv/dsd-engine/inbox/Imported
+
 systemctl daemon-reload
-systemctl enable dsd-engine.service >/dev/null 2>&1 || true
+systemctl enable dsd-engine.service roon-extension-dsd-engine.service >/dev/null 2>&1 || true
+
+# Engine restart: wait for idle unless forced.
+if [ "${FORCE:-0}" != "1" ] && systemctl is-active --quiet dsd-engine; then
+  echo "waiting for the engine to go idle (max 90 s; --force to skip)..."
+  for i in $(seq 1 90); do
+    state=$(echo '{"cmd":"status"}' | timeout 2 python3 -c "
+import socket,sys,json
+s=socket.socket(socket.AF_UNIX)
+try:
+    s.connect('/run/dsd-engine/control.sock'); s.sendall(sys.stdin.buffer.read()+b'\n')
+    print(json.loads(s.makefile().readline())['status']['state'])
+except Exception: print('unknown')
+" 2>/dev/null || echo unknown)
+    [ "$state" != "running" ] && break
+    sleep 1
+  done
+  [ "${state:-idle}" = "running" ] && echo "still playing after 90 s; restarting anyway"
+fi
 systemctl restart dsd-engine.service
-sleep 2
-systemctl --no-pager -l status dsd-engine.service | head -12
+systemctl restart roon-extension-dsd-engine.service
+sleep 3
+systemctl is-active dsd-engine roon-extension-dsd-engine
+systemctl --no-pager -l status dsd-engine.service | head -6
 INSTALL
 
 echo "=== done"

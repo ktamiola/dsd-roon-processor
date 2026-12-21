@@ -222,17 +222,112 @@ fn default_pcm_headroom() -> f64 {
     -3.0
 }
 
+fn default_dither_bits() -> u32 {
+    24
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_manual_headroom() -> f64 {
+    -6.0
+}
+
+fn default_kernels() -> String {
+    "auto".into()
+}
+
+/// PCM output rate as a multiplier over the source family base
+/// (x8 -> 352.8/384 kHz, x4 -> 176.4/192 kHz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PcmRate {
+    #[default]
+    X8,
+    X4,
+}
+
+impl PcmRate {
+    pub fn id(&self) -> &'static str {
+        match self {
+            PcmRate::X8 => "x8",
+            PcmRate::X4 => "x4",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "x8" => Some(PcmRate::X8),
+            "x4" => Some(PcmRate::X4),
+            _ => None,
+        }
+    }
+
+    pub fn mult(&self) -> u32 {
+        match self {
+            PcmRate::X8 => 8,
+            PcmRate::X4 => 4,
+        }
+    }
+}
+
+/// Room-correction headroom source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HeadroomMode {
+    #[default]
+    Auto,
+    Manual,
+}
+
+impl HeadroomMode {
+    pub fn id(&self) -> &'static str {
+        match self {
+            HeadroomMode::Auto => "auto",
+            HeadroomMode::Manual => "manual",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(HeadroomMode::Auto),
+            "manual" => Some(HeadroomMode::Manual),
+            _ => None,
+        }
+    }
+}
+
 /// Settings adjustable at runtime (persisted to state.json).
+/// All post-0.2 fields default, so older state files still load.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RuntimeSettings {
     pub mode: OutputMode,
     pub filter: FilterStyle,
     pub modulator: String,
     pub rc_profile: String,
+    /// Level-matched A/B: profile headroom applied, correction skipped.
+    #[serde(default)]
+    pub rc_bypass: bool,
+    #[serde(default)]
+    pub rc_headroom_mode: HeadroomMode,
+    /// Manual room-correction headroom (dB), used when mode is manual.
+    #[serde(default = "default_manual_headroom")]
+    pub rc_headroom_db: f64,
     pub level_db: f64,
     /// Older state files predate this field.
     #[serde(default = "default_pcm_headroom")]
     pub pcm_headroom_db: f64,
+    #[serde(default = "default_dither_bits")]
+    pub pcm_dither_bits: u32,
+    #[serde(default = "default_true")]
+    pub pcm_noise_shaping: bool,
+    #[serde(default)]
+    pub pcm_rate: PcmRate,
+    /// DSP kernel mode: auto | exact | scalar. The DSD_KERNELS environment
+    /// variable (systemd unit) takes precedence when set.
+    #[serde(default = "default_kernels")]
+    pub kernels: String,
     pub keep_dac_open: bool,
 }
 
@@ -245,8 +340,15 @@ impl RuntimeSettings {
                 .ok_or_else(|| anyhow::anyhow!("bad upsampling.filter {}", cfg.upsampling.filter))?,
             modulator: cfg.modulator.name.clone(),
             rc_profile: cfg.room_correction.profile.clone(),
+            rc_bypass: false,
+            rc_headroom_mode: HeadroomMode::Auto,
+            rc_headroom_db: default_manual_headroom(),
             level_db: cfg.output.level_db,
             pcm_headroom_db: cfg.output.pcm_headroom_db,
+            pcm_dither_bits: cfg.pcm.dither_bits,
+            pcm_noise_shaping: true,
+            pcm_rate: PcmRate::X8,
+            kernels: default_kernels(),
             keep_dac_open: cfg.output.keep_dac_open,
         })
     }
@@ -278,6 +380,11 @@ pub fn load_state(cfg: &Config) -> anyhow::Result<RuntimeSettings> {
             Ok(saved) => s = saved,
             Err(e) => tracing::warn!("ignoring bad state file {}: {e}", sf.display()),
         }
+    }
+    // Migration: the old pseudo-profile "bypass" (DSP-wise identical to
+    // "off") is replaced by the per-profile rc_bypass toggle.
+    if s.rc_profile == "bypass" {
+        s.rc_profile = "off".into();
     }
     Ok(s)
 }

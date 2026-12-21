@@ -1,5 +1,5 @@
 [Unit]
-Description=Roon extension for the DSD engine (settings + status)
+Description=Roon extension for the DSD engine (settings, import, dashboard)
 After=network-online.target dsd-engine.service
 Wants=dsd-engine.service
 
@@ -10,6 +10,10 @@ Group=audio
 WorkingDirectory=/opt/roon-extension-dsd-engine/app
 ExecStart=/opt/roon-extension-dsd-engine/node/bin/node /opt/roon-extension-dsd-engine/app/app.js
 Environment=DSD_ENGINE_SOCKET=/run/dsd-engine/control.sock
+Environment=DSD_INBOX=/srv/dsd-engine/inbox
+Environment=DSD_FILTERS=/etc/dsd-engine/filters
+Environment=DSD_TOOL=/opt/dsd-engine/bin/dsd-tool
+Environment=EXT_STATE_DIR=/var/lib/dsd-engine/extension
 Restart=on-failure
 RestartSec=5
 

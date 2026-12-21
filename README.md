@@ -5,7 +5,9 @@ replacing Roon's built-in DSP on the Roon server (<server-ip>).
 
 Roon plays bit-perfect PCM into an ALSA loopback; the engine captures it,
 applies room correction (REW parametric EQ and/or FIR convolution) in
-realtime and upsamples. All DSP runs in 64-bit floats across cores 1-5
+realtime and upsamples. DSD albums (DSD64 to DSD512, sent natively or as
+DoP) are decoded to 88.2 kHz PCM first and take the same path; see
+[DSD sources](#dsd-sources). All DSP runs in 64-bit floats across cores 1-5
 (Roon keeps core 0). Two output strategies:
 
 - **pcm (default)**: upsample to 352.8/384 kHz PCM with noise-shaped dither
@@ -17,6 +19,7 @@ realtime and upsamples. All DSP runs in 64-bit floats across cores 1-5
 
 ```
 Roon ──bit-perfect──▶ snd-aloop ──▶ capture (core 1)
+                                      │ DSD sources: DSD -> 88.2 kHz PCM
                                       │ per channel:
                                       ▼
                      gain → REW PEQ → FIR conv → stage-1 to 352.8k   (cores 2,3)
@@ -37,6 +40,9 @@ Roon ──bit-perfect──▶ snd-aloop ──▶ capture (core 1)
 | SIMD kernel output vs scalar reference | byte-identical in `exact` mode on all 11 bench configs; `auto` adds two SNR-gated modulator changes, worst delta 0.07 dB (gate 0.30) |
 | Bit-perfect passthrough | verified byte-identical over 4 s |
 | Pause/stop to silence | ~110 ms |
+| DSD-to-PCM decode, in-band SNR (997 Hz @ -6 dBFS) | 175.6 dB from DSD128 (the encoder alone: 176.6), 174.3 dB at DSD512, level exact to 0.001 dB |
+| DSD decode load, both channels, capture core | 0.32% (DSD64) to 1.87% (DSD512); was 2.0-10.6% scalar |
+| Engine processing speed, DSD sources | 313x (DSD64), 157x (DSD128), 99x (DSD256), 54x (DSD512) |
 
 Full before/after tables, perf counters and the SNR acceptance matrix:
 `bench/REPORT.md`. Kernel selection is runtime (`DSD_KERNELS=auto|exact|scalar`,
@@ -48,12 +54,17 @@ branch-free AVX-512 trellis (bitonic keyed selection, states in registers).
 
 - `crates/dsp-core` - all DSP (filter design, polyphase resampling, halfband
   cascade, partitioned FFT convolution, sigma-delta modulators, DoP, dither,
-  REW import with per-channel PEQ). Builds and tests on macOS and Linux.
+  REW import with per-channel PEQ, DSD-to-PCM decoding in `dsd2pcm.rs` and
+  `dsd_input.rs`). Builds and tests on macOS and Linux.
   `cargo test --release`.
 - `crates/engine` - the `dsd-engine` daemon (Linux/ALSA) with an event log,
   per-stage worst-window metering and a multi-key settings protocol.
 - `crates/dsd-tool` - offline render/analyze/bench/filters CLI
-  (`filters --all-rates` is the profile validator the extension uses).
+  (`filters --all-rates` is the profile validator the extension uses), plus
+  `decode` (DSF -> PCM WAV with the engine's decoder), `pack` (DSF -> raw
+  ALSA DSD or DoP stream for `aplay`) and `bench-dsd`.
+- `scripts/dsd_e2e.py` - silent end-to-end test of DSD input on the spare
+  loopback cable (see [DSD sources](#dsd-sources)).
 - `scripts/ntf_design.py` - designs the modulator NTFs (optimized zeros,
   H-inf-controlled Butterworth poles) and writes `modulators/*.toml`.
 - `roon-extension/` - Roon settings/status extension, room-correction
@@ -99,6 +110,85 @@ floor any measurement near -100 dB.)
 | trellis7-m4 | 7 | 1.5 | 0.47 | 180.0 dB | yes (4.9x) |
 | trellis7-m16 | 7 | 1.5 | 0.47 | 183.5 dB | yes (2.5x, AVX-512 trellis) |
 
+## DSD sources
+
+With the zone's DSD Playback Strategy on Native, Roon writes `DSD_U32_LE`
+into the loopback: 32 DSD samples per channel per frame, so DSD64 arrives as
+88.2 kHz frames and DSD512 as 705.6 kHz. With DoP it writes DSD-over-PCM
+frames at 176.4/352.8 kHz (accepted in `S32_LE`, `S24_LE` or `S24_3LE`).
+Before 0.4.0 the engine refused both
+("unsupported capture format 50"). It now decodes either to 88.2 kHz PCM
+(96 kHz for the 48 kHz family), which then gets the same room correction and
+upsampling as any PCM source.
+
+Why decode rather than pass DSD to the MA3: the MA3's MDAT2 re-modulates
+every input to DSD1024 anyway, its USB input takes DoP only up to DSD128
+(a quarter of this library is DSD256/512), and DSD passed straight through
+would skip room correction and carry DSD64's ultrasonic noise (about -30 dB
+above 50 kHz) to the tweeters.
+
+The decoder (`crates/dsp-core/src/dsd2pcm.rs`), per channel:
+
+1. Byte table, /8: a 128-tap linear-phase low-pass at the DSD rate, applied
+   a byte at a time through 16 tables of 256 partial sums, so an output
+   costs 16 table reads and no multiplies. The tables hold Q60 integers,
+   exact in any order.
+2. Halfbands, /2 each, down to 176.4 kHz (one at DSD64, four at DSD512).
+3. Final low-pass, /2 to 88.2 kHz: flat to 20 kHz, -6 dB at 30 kHz for DSD64
+   (its modulator noise rises from about 25 kHz) and at 40 kHz above. Minimum
+   phase when the selected upsampling filter is (apodizing-mp, minphase),
+   linear otherwise. The conventional +6 dB DSD-to-PCM gain (0 dB SACD = 50%
+   modulation = 0 dBFS) is in its taps; PCM mode's -3 dB headroom then
+   applies as for any source. The loudest DSF in this library peaks at
+   -0.7 dB re 0 dB SACD.
+
+Every stage keeps aliases out of 0-44.1 kHz by at least 160 dB. Decoded
+DSD128 measures 175.6 dB in-band SNR against 176.6 dB for the encoder alone.
+
+Safety on the capture side (`crates/dsp-core/src/dsd_input.rs`):
+
+- **Packing check.** ALSA's DSD_U16/U32 hold the oldest 8 samples in the
+  word's most significant byte (MPD's DSD converter is the reference). A
+  source packing it the other way would decode to loud noise, so until the
+  first non-silent block the decoder runs every plausible byte and bit order
+  side by side, outputs silence, and keeps the one whose 20.5-24 kHz band is
+  quiet: correct packing leaves it at -121 dBFS (-56 for the engine's own
+  aggressive DSD64 modulator), any misreading at -31 to -51 dBFS. The event
+  log records the outcome, e.g. "DSD stream check: DSD_U32_LE in ALSA order
+  (other packings 29 dB noisier)". Any other packing is logged as a signal
+  event and still decoded correctly.
+- **DC runs.** Runs of 0x00 or 0xFF bytes longer than 22.7 us are a DC level
+  (a naive player's "silence"), not DSD; they become DSD silence, start
+  included, instead of a full-scale thump.
+- **Seeks and skips.** DSD silence (0x69, or any repeated byte with four
+  ones) decodes to exact digital zero, so the declicker fades Roon's seek
+  gaps as it does for PCM.
+- **DoP.** A PCM session mutes frames carrying DoP markers (runs of four or
+  more) and rebuilds as DoP once 32 confirm it; a DoP session that receives
+  10 ms of non-zero frames without markers rebuilds as PCM.
+
+Decoding runs on the capture thread: 0.32% of core 1 for DSD64 and 1.87% for
+DSD512, both channels, with the AVX-512 kernels (AVX-512 byte-table adds,
+VBMI unpacking, FMA halfbands; scalar fallback bit-identical). Splitting it
+over more cores would cost more in hand-offs than it saves; the per-channel
+front and back chains already run on cores 2-5. Details and the profile
+that shaped the kernels: `bench/REPORT.md`.
+
+The status JSON has a `source` object (`kind` pcm/native/dop, `label`,
+`format`, `frame_rate`, `dsd_rate`, `pcm_rate`, and `check` once the packing
+check concludes), and `stage_speed.capture` / `busy_pct.capture` for the
+decode load. The extension's status line reads
+`DSD256 -> PCM 352.8 kHz | apodizing-mp | RC off | 99x | stable 2 d`; the
+dashboard's Source stage shows the DSD rate and how it arrived.
+
+`scripts/dsd_e2e.py` (run on the server from a built checkout) tests all of
+it without a sound: a second engine instance captures from the spare
+loopback cable (`hw:Loopback,0,0`, fed by `aplay` on `hw:Loopback,1,0`)
+and writes its DAC stream to a paced file (`playback = "file:<path>"`)
+instead of the MA3, while the script plays rendered DSD in every format,
+including a byte-reversed stream, DoP and seek gaps, and checks level, SNR,
+channel order and clicks.
+
 ## One-time Roon setup (two minutes, in the Roon app)
 
 1. Settings → Audio → under the server "roon", find **Loopback PCM**
@@ -109,9 +199,11 @@ floor any measurement near -100 dB.)
 3. In the new zone's Device Setup: leave DSP off, volume control → the
    Mark Levinson extension, max sample rate / bit depth at defaults
    (the loopback accepts up to 768 kHz, so everything passes bit-perfect).
+   DSD Playback Strategy: **Native** (DoP works too); the engine decodes
+   DSD itself, up to DSD512.
 4. Settings → Extensions: both "DSD Engine" and the Mark Levinson extension
    should be paired. The DSD Engine entry shows the extension's version
-   with the running engine's exact build, e.g. `1.2.0 · engine 0.3.3+2e8482d`
+   with the running engine's exact build, e.g. `1.3.0 · engine 0.4.0+2e8482d`
    (the commit it was built from; `-dirty` means uncommitted changes), also
    the second line of its settings page. The settings page is organized into
    sections: **Output** (mode; PCM rate 352.8/384 or 176.4/192 kHz, headroom,
@@ -292,7 +384,13 @@ to 384 kHz the buffer held at 185 ms with one step in 150 s.
   (original code) or `exact` (byte-identical SIMD only) to
   `dsd-engine.service`; `DSD_EF_ASM=0` disables just the asm modulator block.
 - Benchmarks: `scripts/bench_matrix.sh <dsd-tool> <outdir> [--perf] [--snr]`
-  (idle-gated, core-pinned), compared with `scripts/bench_compare.py`.
+  (idle-gated, core-pinned), compared with `scripts/bench_compare.py`; DSD
+  input: `dsd-tool bench-dsd --kernels auto|scalar`.
+- DSD input end to end, silently: `python3 scripts/dsd_e2e.py` on the server
+  in a built checkout (uses the spare loopback cable and a file sink).
+- Decode a DSF with the engine's decoder: `dsd-tool decode --input a.dsf
+  --output a.wav`; raw ALSA test streams: `dsd-tool pack --input a.dsf
+  --output a.raw --format dsd_u32_le` (prints the `aplay` command).
 - Soak test: `sudo -u dsdengine python3 /opt/dsd-engine/bin/soak.py run 8`
   plays randomized mixed-rate material for 8 h, with a 15-minute continuous
   segment every hour so clock drift has time to surface as drops;

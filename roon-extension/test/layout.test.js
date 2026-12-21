@@ -175,6 +175,43 @@ test("layout: performance + stability present, engine down handled", () => {
     assert.ok(labelsOf(down).some((t) => /Engine error/.test(t)));
 });
 
+test("layout: DSD sources show their rate, decode stage and packing check", () => {
+    const source = {
+        kind: "native",
+        label: "DSD256",
+        format: "DSD_U32_LE",
+        frame_rate: 352800,
+        dsd_rate: 11289600,
+        pcm_rate: 88200,
+        check: "DSD_U32_LE in ALSA order (other packings 45 dB noisier)",
+        check_ok: true,
+    };
+    const st = {
+        fs_in: 88200,
+        source,
+        processing_speed: 48.2,
+        stage_speed: { front_l: 331, front_r: 291, back_l: 329, back_r: 325, capture: 48.2 },
+    };
+    const labels = labelsOf(buildLayout(ctx({ mode: "pcm" }, st)));
+    assert.ok(labels.some((t) => t.startsWith("Now playing: DSD256 -> PCM 352.8 kHz · 48.2x realtime")), labels.join("\n"));
+    assert.ok(labels.some((t) => /bottleneck: DSD decoder/.test(t)));
+    assert.ok(labels.some((t) => /DSD decode 48.2x/.test(t)));
+    assert.ok(labels.some((t) => /^Signal: DSD256 \(decoded to 88.2 kHz\) -> 352.8 kHz PCM/.test(t)));
+    assert.ok(labels.some((t) => t === `DSD input: ${source.check}`));
+    // PCM sources look exactly as before.
+    const pcm = labelsOf(buildLayout(ctx({ mode: "pcm" }, { source: { kind: "pcm", label: "44.1 kHz" } })));
+    assert.ok(pcm.some((t) => t.startsWith("Now playing: 44.1 kHz -> PCM 352.8 kHz")));
+    assert.ok(!pcm.some((t) => /DSD decode|DSD input/.test(t)));
+    // Idle: the last session names its source; older engines without one
+    // still show their rate.
+    const idle = labelsOf(
+        buildLayout(ctx({ mode: "pcm" }, { state: "idle", last_session: { fs_in: 88200, source, mode: "pcm", duration_s: 300, reason: "stream ended" } }))
+    );
+    assert.ok(idle.some((t) => /^Idle\. Last session: DSD256 -> pcm, 5 m/.test(t)), idle.join("\n"));
+    const old = labelsOf(buildLayout(ctx({ mode: "pcm" }, { state: "idle", last_session: { fs_in: 96000, mode: "pcm" } })));
+    assert.ok(old.some((t) => /^Idle\. Last session: 96 kHz -> pcm/.test(t)));
+});
+
 test("layout: the engine's exact build heads the page", () => {
     const l = buildLayout(ctx({ mode: "pcm" }, { version: "0.3.3+2e8482d-dirty" }));
     assert.equal(l.layout[1].title, "Engine 0.3.3+2e8482d-dirty · extension 1.1.0");

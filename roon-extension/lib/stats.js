@@ -157,7 +157,8 @@ class Stats {
         if (running && st.processing_speed != null && ++this._speedSampleCounter % 5 === 0) {
             const key = [
                 st.mode,
-                st.fs_in,
+                // DSD sources decode to 88.2 kHz but cost more than 88.2k PCM.
+                st.source && st.source.kind !== "pcm" ? st.source.label : st.fs_in,
                 st.filter,
                 st.mode?.startsWith("dsd") ? st.modulator : "-",
                 st.rc_profile && st.rc_profile !== "off" && !st.rc_bypass ? st.rc_profile : "off",

@@ -1,0 +1,388 @@
+[
+  {
+    "case": "pcm44",
+    "seconds": 3.9,
+    "L_dbfs": -23.0,
+    "L_snr_db": 152.9,
+    "L_crosstalk_db": -213.6,
+    "R_dbfs": -23.0,
+    "R_snr_db": 152.9,
+    "R_crosstalk_db": -211.7,
+    "max_step_ratio": 1.0,
+    "max_step_at_ms": [
+      1218.7,
+      -2677.6
+    ],
+    "peak_dbfs": -23.0,
+    "ok": true,
+    "source": "44.1 kHz",
+    "check": null,
+    "events": [
+      "session started: 44.1 kHz -> pcm (apodizing-mp, rc off)",
+      "session ended after 4s (44.1 kHz -> pcm, stream ended)"
+    ],
+    "stream_gaps": 1,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  },
+  {
+    "case": "dsd64_u32le",
+    "seconds": 3.95,
+    "L_dbfs": -22.979,
+    "L_snr_db": 119.0,
+    "L_crosstalk_db": -174.1,
+    "R_dbfs": -22.979,
+    "R_snr_db": 118.9,
+    "R_crosstalk_db": -173.3,
+    "max_step_ratio": 1.01,
+    "max_step_at_ms": [
+      2442.8,
+      -1503.2
+    ],
+    "peak_dbfs": -22.98,
+    "ok": true,
+    "source": "DSD64",
+    "check": "DSD stream check: DSD_U32_LE in ALSA order (other packings 28 dB noisier)",
+    "events": [
+      "session started: DSD64 -> pcm (apodizing-mp, rc off)",
+      "DSD stream check: DSD_U32_LE in ALSA order (other packings 28 dB noisier)",
+      "session ended after 4s (DSD64 -> pcm, stream ended)"
+    ],
+    "stream_gaps": 2,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  },
+  {
+    "case": "dsd64_u32le_reversed",
+    "seconds": 3.94,
+    "L_dbfs": -22.979,
+    "L_snr_db": 119.0,
+    "L_crosstalk_db": -175.4,
+    "R_dbfs": -22.979,
+    "R_snr_db": 118.9,
+    "R_crosstalk_db": -174.1,
+    "max_step_ratio": 1.01,
+    "max_step_at_ms": [
+      2439.8,
+      -1503.2
+    ],
+    "peak_dbfs": -22.98,
+    "ok": true,
+    "source": "DSD64",
+    "check": "DSD stream check: DSD_U32_LE in reversed byte order (other packings 29 dB noisier)",
+    "events": [
+      "session started: DSD64 -> pcm (apodizing-mp, rc off)",
+      "DSD stream check: DSD_U32_LE in reversed byte order (other packings 29 dB noisier)",
+      "session ended after 4s (DSD64 -> pcm, stream ended)"
+    ],
+    "stream_gaps": 3,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  },
+  {
+    "case": "dsd64_u32be",
+    "seconds": 3.91,
+    "L_dbfs": -22.979,
+    "L_snr_db": 119.0,
+    "L_crosstalk_db": -174.0,
+    "R_dbfs": -22.979,
+    "R_snr_db": 118.9,
+    "R_crosstalk_db": -174.3,
+    "max_step_ratio": 1.01,
+    "max_step_at_ms": [
+      2404.8,
+      -1503.2
+    ],
+    "peak_dbfs": -22.98,
+    "ok": true,
+    "source": "DSD64",
+    "check": "DSD stream check: DSD_U32_BE in ALSA order (other packings 32 dB noisier)",
+    "events": [
+      "session started: DSD64 -> pcm (apodizing-mp, rc off)",
+      "DSD stream check: DSD_U32_BE in ALSA order (other packings 32 dB noisier)",
+      "session ended after 4s (DSD64 -> pcm, stream ended)"
+    ],
+    "stream_gaps": 4,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  },
+  {
+    "case": "dsd64_u8",
+    "seconds": 3.9,
+    "L_dbfs": -22.979,
+    "L_snr_db": 119.0,
+    "L_crosstalk_db": -174.4,
+    "R_dbfs": -22.979,
+    "R_snr_db": 118.9,
+    "R_crosstalk_db": -174.4,
+    "max_step_ratio": 1.01,
+    "max_step_at_ms": [
+      2396.8,
+      -1503.2
+    ],
+    "peak_dbfs": -22.98,
+    "ok": true,
+    "source": "DSD64",
+    "check": "DSD stream check: DSD_U8 in ALSA order (other packings 32 dB noisier)",
+    "events": [
+      "session started: DSD64 -> pcm (apodizing-mp, rc off)",
+      "DSD stream check: DSD_U8 in ALSA order (other packings 32 dB noisier)",
+      "session ended after 4s (DSD64 -> pcm, stream ended)"
+    ],
+    "stream_gaps": 5,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  },
+  {
+    "case": "dsd128_u16le",
+    "seconds": 3.94,
+    "L_dbfs": -22.979,
+    "L_snr_db": 152.4,
+    "L_crosstalk_db": -217.0,
+    "R_dbfs": -22.979,
+    "R_snr_db": 152.4,
+    "R_crosstalk_db": -205.7,
+    "max_step_ratio": 1.0,
+    "max_step_at_ms": [
+      1923.8,
+      -2015.2
+    ],
+    "peak_dbfs": -22.98,
+    "ok": true,
+    "source": "DSD128",
+    "check": "DSD stream check: DSD_U16_LE in ALSA order (other packings 21 dB noisier)",
+    "events": [
+      "session started: DSD128 -> pcm (apodizing-mp, rc off)",
+      "DSD stream check: DSD_U16_LE in ALSA order (other packings 21 dB noisier)",
+      "session ended after 4s (DSD128 -> pcm, stream ended)"
+    ],
+    "stream_gaps": 6,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  },
+  {
+    "case": "dsd128_u32le",
+    "seconds": 3.91,
+    "L_dbfs": -22.979,
+    "L_snr_db": 152.5,
+    "L_crosstalk_db": -217.0,
+    "R_dbfs": -22.979,
+    "R_snr_db": 152.4,
+    "R_crosstalk_db": -214.3,
+    "max_step_ratio": 1.0,
+    "max_step_at_ms": [
+      623.9,
+      -3284.0
+    ],
+    "peak_dbfs": -22.98,
+    "ok": true,
+    "source": "DSD128",
+    "check": "DSD stream check: DSD_U32_LE in ALSA order (other packings 24 dB noisier)",
+    "events": [
+      "session started: DSD128 -> pcm (apodizing-mp, rc off)",
+      "DSD stream check: DSD_U32_LE in ALSA order (other packings 24 dB noisier)",
+      "session ended after 4s (DSD128 -> pcm, stream ended)"
+    ],
+    "stream_gaps": 7,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  },
+  {
+    "case": "dsd256_u32le",
+    "seconds": 3.91,
+    "L_dbfs": -22.979,
+    "L_snr_db": 152.3,
+    "L_crosstalk_db": -206.6,
+    "R_dbfs": -22.979,
+    "R_snr_db": 152.3,
+    "R_crosstalk_db": -207.7,
+    "max_step_ratio": 1.0,
+    "max_step_at_ms": [
+      614.6,
+      -3299.4
+    ],
+    "peak_dbfs": -22.98,
+    "ok": true,
+    "source": "DSD256",
+    "check": "DSD stream check: DSD_U32_LE in ALSA order (other packings 19 dB noisier)",
+    "events": [
+      "session started: DSD256 -> pcm (apodizing-mp, rc off)",
+      "DSD stream check: DSD_U32_LE in ALSA order (other packings 19 dB noisier)",
+      "session ended after 4s (DSD256 -> pcm, stream ended)"
+    ],
+    "stream_gaps": 8,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  },
+  {
+    "case": "dsd512_u32le",
+    "seconds": 3.92,
+    "L_dbfs": -22.979,
+    "L_snr_db": 152.2,
+    "L_crosstalk_db": -207.5,
+    "R_dbfs": -22.979,
+    "R_snr_db": 152.2,
+    "R_crosstalk_db": -211.3,
+    "max_step_ratio": 1.0,
+    "max_step_at_ms": [
+      289.4,
+      -3635.6
+    ],
+    "peak_dbfs": -22.98,
+    "ok": true,
+    "source": "DSD512",
+    "check": "DSD stream check: DSD_U32_LE in ALSA order (other packings 16 dB noisier)",
+    "events": [
+      "session started: DSD512 -> pcm (apodizing-mp, rc off)",
+      "DSD stream check: DSD_U32_LE in ALSA order (other packings 16 dB noisier)",
+      "session ended after 4s (DSD512 -> pcm, stream ended)"
+    ],
+    "stream_gaps": 9,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  },
+  {
+    "case": "dop64_s32le",
+    "seconds": 3.81,
+    "L_dbfs": -22.979,
+    "L_snr_db": 119.0,
+    "L_crosstalk_db": -173.7,
+    "R_dbfs": -22.979,
+    "R_snr_db": 118.9,
+    "R_crosstalk_db": -173.0,
+    "max_step_ratio": 1.01,
+    "max_step_at_ms": [
+      2307.7,
+      -1503.2
+    ],
+    "peak_dbfs": -22.98,
+    "ok": true,
+    "source": "DSD64 (DoP)",
+    "check": null,
+    "events": [
+      "session started: 176.4 kHz -> pcm (apodizing-mp, rc off)",
+      "session ended after 0s (176.4 kHz -> pcm, DoP detected)",
+      "session started: DSD64 (DoP) -> pcm (apodizing-mp, rc off)",
+      "session ended after 4s (DSD64 (DoP) -> pcm, stream ended)"
+    ],
+    "stream_gaps": 10,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  },
+  {
+    "case": "dsd64_gap_idle",
+    "seconds": 4.01,
+    "gap_ms": 100.0,
+    "L_dbfs": -22.979,
+    "L_snr_db": 118.9,
+    "L_crosstalk_db": -168.6,
+    "R_dbfs": -22.979,
+    "R_snr_db": 119.0,
+    "R_crosstalk_db": -168.7,
+    "max_step_ratio": 1.01,
+    "max_step_at_ms": [
+      2506.8,
+      -1503.2
+    ],
+    "peak_dbfs": -22.98,
+    "ok": true,
+    "source": "DSD64",
+    "check": "DSD stream check: DSD_U32_LE in ALSA order (other packings 31 dB noisier)",
+    "events": [
+      "session started: DSD64 -> pcm (apodizing-mp, rc off)",
+      "DSD stream check: DSD_U32_LE in ALSA order (other packings 31 dB noisier)",
+      "session ended after 4s (DSD64 -> pcm, stream ended)"
+    ],
+    "stream_gaps": 12,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  },
+  {
+    "case": "dsd64_gap_zeros",
+    "seconds": 4.0,
+    "gap_ms": 100.0,
+    "L_dbfs": -22.979,
+    "L_snr_db": 118.9,
+    "L_crosstalk_db": -167.0,
+    "R_dbfs": -22.979,
+    "R_snr_db": 119.0,
+    "R_crosstalk_db": -169.8,
+    "max_step_ratio": 1.01,
+    "max_step_at_ms": [
+      2496.8,
+      -1503.2
+    ],
+    "peak_dbfs": -22.98,
+    "ok": true,
+    "source": "DSD64",
+    "check": "DSD stream check: DSD_U32_LE in ALSA order (other packings 28 dB noisier)",
+    "events": [
+      "session started: DSD64 -> pcm (apodizing-mp, rc off)",
+      "DSD stream check: DSD_U32_LE in ALSA order (other packings 28 dB noisier)",
+      "session ended after 4s (DSD64 -> pcm, stream ended)"
+    ],
+    "stream_gaps": 14,
+    "health": {
+      "cap_overruns": 0,
+      "ring_underruns": 0,
+      "drops": 0,
+      "out_xruns": 0,
+      "pcm_clips": 0
+    }
+  }
+]

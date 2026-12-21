@@ -4,10 +4,12 @@
 
 use crate::config::{self, Config, HeadroomMode, RuntimeSettings};
 use crate::control;
-use crate::loopback::{CaptureFormat, LoopbackCtl, SlaveState};
+use crate::input::InputSpec;
+use crate::loopback::{LoopbackCtl, SlaveState};
 use crate::metrics::{now_epoch, EngineState, Metrics};
 use crate::rt;
-use crate::session::{OutputMsg, Session};
+use crate::session::{check, OutputMsg, Session};
+use dsp_core::dsd2pcm::DecimPhase;
 use dsp_core::pipeline::{ChainConfig, OutputMode};
 use dsp_core::rew::RoomProfile;
 use dsp_core::sdm::ModulatorDef;
@@ -224,6 +226,12 @@ pub fn run() -> anyhow::Result<()> {
     let mut open_error: Option<(u64, String, Instant)> = None;
     let mut watch = CounterWatch::new(&metrics);
     let mut last_watch = Instant::now();
+    // (format, rate) on which a PCM session saw DoP markers: the next session
+    // on those controls decodes DoP.
+    let mut dop_hint: Option<(i32, u32)> = None;
+    // Packing-check result already logged for the current session.
+    let mut check_logged = check::NONE;
+    let mut session_label = String::new();
 
     tracing::info!("supervisor running");
     while !SHUTDOWN.load(Ordering::Relaxed) {
@@ -235,15 +243,14 @@ pub fn run() -> anyhow::Result<()> {
             let context = {
                 let st = shared.settings.lock().unwrap();
                 if session.is_some() {
-                    let fs = metrics.fs_in.load(Ordering::Relaxed);
                     let rc = if st.rc_profile == "off" {
                         String::new()
                     } else {
                         format!(", rc {}", st.rc_profile)
                     };
                     format!(
-                        " ({} kHz -> {}, {}{}{})",
-                        fs as f64 / 1000.0,
+                        " ({} -> {}, {}{}{})",
+                        session_label,
                         st.mode.id(),
                         st.filter.id(),
                         if st.mode.is_dsd() {
@@ -270,11 +277,35 @@ pub fn run() -> anyhow::Result<()> {
         let gen = shared.gen.load(Ordering::Relaxed);
 
         if let Some(s) = &session {
+            // Native DSD: report the packing check once it concludes.
+            let chk = s.flags.check.load(Ordering::Relaxed);
+            if chk != check_logged && (chk & 0xFF) >= check::CONFIRMED {
+                check_logged = chk;
+                let (state, alsa, text) = check::describe(chk, s.input.format_name());
+                let kind = if state == check::CONFIRMED && alsa { "session" } else { "signal" };
+                tracing::info!("DSD stream check: {text}");
+                metrics.events.push(kind, format!("DSD stream check: {text}"));
+                if let Some(info) = metrics.session_info.lock().unwrap().as_mut() {
+                    if let Some(src) = info.get_mut("source").and_then(|v| v.as_object_mut()) {
+                        src.insert("check".into(), json!(text));
+                        src.insert("check_ok".into(), json!(state == check::CONFIRMED));
+                    }
+                }
+            }
             let failed = s.failed.load(Ordering::Relaxed);
-            let rate_changed = slave.active && slave.rate != s.fs_in;
-            if !slave.active || failed || rate_changed || gen != session_gen {
-                let reason = if failed {
+            let dop_seen = s.flags.dop_seen.load(Ordering::Relaxed);
+            let dop_lost = s.flags.dop_lost.load(Ordering::Relaxed);
+            let format_changed = slave.active && slave.format != s.input.ctl_format;
+            let rate_changed = slave.active && slave.rate != s.input.ctl_rate;
+            if !slave.active || failed || format_changed || rate_changed || gen != session_gen {
+                let reason = if dop_seen {
+                    "DoP detected"
+                } else if dop_lost {
+                    "DoP ended"
+                } else if failed {
                     "session failed"
+                } else if format_changed {
+                    "format change"
                 } else if rate_changed {
                     "rate change"
                 } else if gen != session_gen {
@@ -282,9 +313,14 @@ pub fn run() -> anyhow::Result<()> {
                 } else {
                     "stream ended"
                 };
+                if dop_seen {
+                    dop_hint = Some((s.input.ctl_format, s.input.ctl_rate));
+                } else if dop_lost {
+                    dop_hint = None;
+                }
                 metrics.set_state(EngineState::Draining);
                 tracing::info!(
-                    "stopping session (active={}, failed={failed}, rate_changed={rate_changed}, settings_changed={})",
+                    "stopping session (active={}, reason={reason}, settings_changed={})",
                     slave.active,
                     gen != session_gen
                 );
@@ -315,9 +351,9 @@ pub fn run() -> anyhow::Result<()> {
                 metrics.events.push(
                     "session",
                     format!(
-                        "session ended after {} ({} kHz -> {}, {})",
+                        "session ended after {} ({} -> {}, {})",
                         human_duration(duration_s),
-                        fs_in as f64 / 1000.0,
+                        session_label,
                         mode.id(),
                         reason
                     ),
@@ -334,12 +370,15 @@ pub fn run() -> anyhow::Result<()> {
             && last_build_fail.elapsed() > Duration::from_secs(1)
         {
             let st = shared.settings.lock().unwrap().clone();
-            match build_session(&cfg, &metrics, &st, &slave, &out_tx) {
+            let dop = dop_hint == Some((slave.format, slave.rate));
+            match build_session(&cfg, &metrics, &st, &slave, dop, &out_tx) {
                 Ok(s) => {
                     metrics.set_state(EngineState::Running);
                     *metrics.last_error.lock().unwrap() = None;
                     open_error = None;
                     session_started = Some(Instant::now());
+                    check_logged = check::NONE;
+                    session_label = s.input.label();
                     let rc_desc = if st.rc_profile == "off" {
                         "rc off".to_string()
                     } else if st.rc_bypass {
@@ -351,6 +390,7 @@ pub fn run() -> anyhow::Result<()> {
                     *metrics.session_info.lock().unwrap() = Some(json!({
                         "started_at": now_epoch(),
                         "fs_in": s.fs_in,
+                        "source": s.input.json(),
                         "mode": st.mode.id(),
                         "filter": st.filter.id(),
                         "modulator": if st.mode.is_dsd() { Some(st.modulator.clone()) } else { None },
@@ -361,8 +401,8 @@ pub fn run() -> anyhow::Result<()> {
                     metrics.events.push(
                         "session",
                         format!(
-                            "session started: {} kHz -> {} ({}, {}{})",
-                            s.fs_in as f64 / 1000.0,
+                            "session started: {} -> {} ({}, {}{})",
+                            session_label,
                             st.mode.id(),
                             st.filter.id(),
                             if st.mode.is_dsd() {
@@ -430,27 +470,33 @@ fn build_session(
     metrics: &Arc<Metrics>,
     st: &RuntimeSettings,
     slave: &SlaveState,
+    dop: bool,
     out_tx: &mpsc::Sender<OutputMsg>,
 ) -> anyhow::Result<Session> {
     metrics.set_state(EngineState::Starting);
-    let format = CaptureFormat::from_raw(slave.format)
-        .ok_or_else(|| anyhow::anyhow!("unsupported capture format {}", slave.format))?;
     anyhow::ensure!(slave.channels == 2, "need 2 channels, got {}", slave.channels);
-    // The slave-rate ctl clamps at 192 kHz; probe the real negotiated rate.
-    let mut slave = *slave;
-    match crate::loopback::probe_capture_rate(&cfg.devices.capture, slave.rate) {
-        Ok(real) if real != slave.rate => {
-            tracing::info!("slave rate ctl said {}, capture negotiates {}", slave.rate, real);
-            slave.rate = real;
+    // Probe the negotiated rate; the controls are declared with max 192 kHz
+    // (they read the real value on this kernel, but don't rely on it).
+    let frame_rate = match crate::loopback::probe_capture_rate(&cfg.devices.capture, slave.rate) {
+        Ok(real) => {
+            if real != slave.rate {
+                tracing::info!("slave rate ctl said {}, capture negotiates {}", slave.rate, real);
+            }
+            real
         }
-        Ok(_) => {}
-        Err(e) => tracing::warn!("capture rate probe failed ({e}); trusting ctl"),
-    }
-    anyhow::ensure!(
-        dsp_core::rates::SUPPORTED_INPUT_RATES.contains(&slave.rate),
-        "unsupported rate {}",
-        slave.rate
-    );
+        Err(e) => {
+            tracing::warn!("capture rate probe failed ({e}); trusting ctl");
+            slave.rate
+        }
+    };
+    let input = InputSpec::new(slave.format, slave.rate, frame_rate, dop)?;
+    let chain_rate = input.chain_rate();
+    // DSD's final decimation filter follows the upsampler's phase choice.
+    let phase = if st.filter.is_minimum_phase() {
+        DecimPhase::Minimum
+    } else {
+        DecimPhase::Linear
+    };
 
     // Kernel selection for this session (env DSD_KERNELS wins; set_mode is
     // honoured by every chain constructed after this call).
@@ -478,10 +524,10 @@ fn build_session(
     };
 
     let room = if st.rc_profile != "off" && st.mode != OutputMode::Passthrough {
-        match RoomProfile::load(&cfg.room_correction.dir.join(&st.rc_profile), slave.rate) {
+        match RoomProfile::load(&cfg.room_correction.dir.join(&st.rc_profile), chain_rate) {
             Ok(mut p) => {
                 let auto_headroom = p.headroom_db;
-                let peak_gain = p.peak_gain_db(slave.rate as f64);
+                let peak_gain = p.peak_gain_db(chain_rate as f64);
                 let mut clip_risk = false;
                 if st.rc_headroom_mode == HeadroomMode::Manual {
                     p.headroom_db = st.rc_headroom_db.clamp(-24.0, 0.0);
@@ -525,7 +571,7 @@ fn build_session(
                 *metrics.rc_info.lock().unwrap() = json!({
                     "profile": p.name,
                     "bypass": st.rc_bypass,
-                    "rate": slave.rate,
+                    "rate": chain_rate,
                     "applied_headroom_db": (p.headroom_db * 100.0).round() / 100.0,
                     "auto_headroom_db": (auto_headroom * 100.0).round() / 100.0,
                     "peak_gain_db": (peak_gain * 100.0).round() / 100.0,
@@ -551,7 +597,7 @@ fn build_session(
     };
 
     let chain_cfg = ChainConfig {
-        fs_in: slave.rate,
+        fs_in: chain_rate,
         mode: st.mode,
         filter: st.filter,
         level_db: st.level_db,
@@ -564,9 +610,15 @@ fn build_session(
         conv_block: 1024,
     };
     tracing::info!(
-        "starting session: {} Hz {} -> {} ({}, {}, rc {}{}, kernels {})",
-        slave.rate,
-        format.name(),
+        "starting session: {} ({} at {} Hz{}) -> {} ({}, {}, rc {}{}, kernels {})",
+        input.label(),
+        input.format_name(),
+        frame_rate,
+        if input.is_dsd() {
+            format!(", decoded to {chain_rate} Hz, {phase:?} phase")
+        } else {
+            String::new()
+        },
         st.mode.id(),
         st.filter.id(),
         st.modulator,
@@ -574,5 +626,5 @@ fn build_session(
         if st.rc_bypass { " bypass" } else { "" },
         kern,
     );
-    Session::start(cfg, metrics, chain_cfg, format, out_tx)
+    Session::start(cfg, metrics, chain_cfg, input, phase, out_tx)
 }

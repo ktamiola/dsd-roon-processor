@@ -251,6 +251,7 @@ fn status(shared: &Arc<Shared>) -> Value {
         "front_r": speed_val(busy_ppm[1]),
         "back_l": speed_val(busy_ppm[2]),
         "back_r": speed_val(busy_ppm[3]),
+        "capture": speed_val(busy_ppm[5]),
     });
     // Worst 0.5 s window since session start: the lowest momentary speed.
     let stage_peak = json!({
@@ -258,16 +259,18 @@ fn status(shared: &Arc<Shared>) -> Value {
         "front_r": speed_val(peak_ppm[1]),
         "back_l": speed_val(peak_ppm[2]),
         "back_r": speed_val(peak_ppm[3]),
+        "capture": speed_val(peak_ppm[5]),
     });
+    // Pipelined stages: front L/R, back L/R and the capture thread (which
+    // decodes DSD sources).
+    let slowest = |ppm: &[u32]| [ppm[0], ppm[1], ppm[2], ppm[3], ppm[5]].into_iter().max().unwrap_or(0);
     let processing_speed = if running {
-        let max_ppm = busy_ppm[..4].iter().copied().max().unwrap_or(0);
-        Value::from(speed_of(max_ppm))
+        Value::from(speed_of(slowest(&busy_ppm)))
     } else {
         Value::Null
     };
     let processing_speed_min = if running {
-        let max_ppm = peak_ppm[..4].iter().copied().max().unwrap_or(0);
-        Value::from(speed_of(max_ppm))
+        Value::from(speed_of(slowest(&peak_ppm)))
     } else {
         Value::Null
     };
@@ -322,8 +325,10 @@ fn status(shared: &Arc<Shared>) -> Value {
         "limited": m.limited.load(Ordering::Relaxed),
         "pcm_clips": m.pcm_clips.load(Ordering::Relaxed),
         "stream_gaps": m.stream_gaps.load(Ordering::Relaxed),
-        "busy_pct": {"worker_l": busy[0], "worker_r": busy[1], "sdm_l": busy[2], "sdm_r": busy[3], "output": busy[4]},
+        "busy_pct": {"worker_l": busy[0], "worker_r": busy[1], "sdm_l": busy[2], "sdm_r": busy[3], "output": busy[4], "capture": busy[5]},
         "sessions": m.sessions.load(Ordering::Relaxed),
+        // What the loopback carries now: PCM, native DSD or DoP.
+        "source": m.session_info.lock().unwrap().as_ref().and_then(|s| s.get("source").cloned()),
         "session": m.session_info.lock().unwrap().clone(),
         "last_session": m.last_session.lock().unwrap().clone(),
         "started_at": started_at,

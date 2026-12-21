@@ -72,6 +72,125 @@ fn time_block(json: &mut serde_json::Map<String, serde_json::Value>, name: &str,
 /// Engine mid-rate chunk bound: the sdm/pcm threads take `n.min(4096)`.
 const BACK_CHUNK: usize = 4096;
 
+/// `dsd-tool bench-dsd`: the DSD input path per DSD rate, in the engine's
+/// 10 ms capture blocks, on pseudo-random DSD bytes (no idle runs, so every
+/// output is computed). Reports realtime factors (per channel) and ns per
+/// output sample, plus the full DSD-source chain into PCM output.
+pub fn run_dsd(
+    rate: dsp_core::dsd2pcm::DsdRate,
+    phase: dsp_core::dsd2pcm::DecimPhase,
+    cfg: &ChainConfig,
+    spec: &BenchSpec,
+) -> anyhow::Result<serde_json::Value> {
+    use dsp_core::dsd2pcm::{BitOrder, DsdDecimator};
+    use dsp_core::dsd_input::{DcRunGuard, NativeFormat, NativeUnpacker};
+    let bytes_per_s = (rate.bit_rate / 8) as usize;
+    let n = (spec.seconds * bytes_per_s as f64) as usize;
+    let audio_s = n as f64 / bytes_per_s as f64;
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let ch: Vec<u8> = (0..n).map(|_| (next() >> 56) as u8).collect();
+    let block = bytes_per_s / 100;
+
+    // Reference pass: output and checksum.
+    let mut pcm = Vec::with_capacity(n / rate.bytes_per_output() + 64);
+    {
+        let mut d = DsdDecimator::new(rate, BitOrder::MsbFirst, phase);
+        for c in ch.chunks(block) {
+            d.process(c, &mut pcm);
+        }
+    }
+    let mut h = FNV_OFFSET;
+    for v in &pcm {
+        h = fnv1a64(h, &v.to_le_bytes());
+    }
+
+    let mut t_dec = Vec::new();
+    let mut t_unpack = Vec::new();
+    let mut t_guard = Vec::new();
+    let mut t_front = Vec::new();
+    let mut t_back = Vec::new();
+    // Interleaved DSD_U32_LE frames for the unpacker.
+    let raw: Vec<u8> = ch
+        .chunks_exact(4)
+        .flat_map(|w| [w[3], w[2], w[1], w[0], w[3], w[2], w[1], w[0]])
+        .collect();
+    for _ in 0..spec.repeat.max(1) {
+        {
+            let mut d = DsdDecimator::new(rate, BitOrder::MsbFirst, phase);
+            let mut out = Vec::with_capacity(pcm.len() + 64);
+            let t0 = Instant::now();
+            for c in ch.chunks(block) {
+                d.process(c, &mut out);
+            }
+            t_dec.push(t0.elapsed().as_secs_f64());
+        }
+        {
+            let u = NativeUnpacker::new(NativeFormat::U32Le, false);
+            let (mut l, mut r) = (Vec::with_capacity(n), Vec::with_capacity(n));
+            let t0 = Instant::now();
+            for c in raw.chunks(2 * block / 8 * 8) {
+                u.unpack(c, &mut l, &mut r);
+            }
+            t_unpack.push(t0.elapsed().as_secs_f64());
+        }
+        {
+            let mut g = DcRunGuard::new(rate, BitOrder::MsbFirst);
+            let mut out = Vec::with_capacity(n);
+            let t0 = Instant::now();
+            for c in ch.chunks(block) {
+                g.process(c, &mut out);
+            }
+            t_guard.push(t0.elapsed().as_secs_f64());
+        }
+        {
+            let mut front = FrontChain::new(cfg, 0);
+            let mut mid = Vec::with_capacity(pcm.len() * 4 + 64);
+            let pcm_block = rate.pcm_rate() as usize / 100;
+            let t0 = Instant::now();
+            for c in pcm.chunks(pcm_block) {
+                front.process(c, &mut mid);
+            }
+            t_front.push(t0.elapsed().as_secs_f64());
+            let mut back = BackChain::new(cfg, 0)?;
+            let mut out = Vec::with_capacity(mid.len() + 16);
+            let t0 = Instant::now();
+            for c in mid.chunks(BACK_CHUNK) {
+                back.process_pcm(c, &mut out);
+            }
+            t_back.push(t0.elapsed().as_secs_f64());
+        }
+    }
+    let mut j = serde_json::Map::new();
+    j.insert("dsd".into(), json!(rate.label()));
+    j.insert("phase".into(), json!(format!("{phase:?}").to_lowercase()));
+    j.insert("kernels".into(), json!(dsp_core::simd::description()));
+    j.insert("audio_seconds".into(), json!(audio_s));
+    j.insert("pcm_samples".into(), json!(pcm.len()));
+    j.insert("checksum_fnv1a64".into(), json!(format!("{h:016x}")));
+    let dec_med = time_block(&mut j, "decimate", audio_s, &t_dec);
+    j.insert("decimate_ns_per_output".into(), json!(dec_med * 1e9 / pcm.len() as f64));
+    j.insert("decimate_ns_per_byte".into(), json!(dec_med * 1e9 / n as f64));
+    // The unpacker handles both channels at once.
+    time_block(&mut j, "unpack_stereo", audio_s, &t_unpack);
+    time_block(&mut j, "dc_guard", audio_s, &t_guard);
+    let front_med = time_block(&mut j, "front", audio_s, &t_front);
+    let back_med = time_block(&mut j, "back", audio_s, &t_back);
+    // Capture core: unpack (stereo) + guard and decimator for both channels.
+    let (unpack_med, _) = stats(&t_unpack);
+    let (guard_med, _) = stats(&t_guard);
+    let capture = unpack_med + 2.0 * (guard_med + dec_med);
+    j.insert("capture_core_rt".into(), json!(audio_s / capture));
+    j.insert("capture_core_load_pct".into(), json!(100.0 * capture / audio_s));
+    j.insert("processing_speed".into(), json!(audio_s / front_med.max(back_med).max(capture)));
+    Ok(serde_json::Value::Object(j))
+}
+
 pub fn run(cfg: &ChainConfig, spec: &BenchSpec, labels: serde_json::Value) -> anyhow::Result<()> {
     anyhow::ensure!(
         cfg.mode != dsp_core::pipeline::OutputMode::Passthrough,

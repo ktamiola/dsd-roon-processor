@@ -12,6 +12,17 @@ function kHz(hz) {
     return (k % 1 ? k.toFixed(1) : k.toFixed(0)) + " kHz";
 }
 
+/** What the loopback carries, from a status or session object: "44.1 kHz",
+ *  "DSD256", "DSD64 (DoP)". Older engines report only fs_in. */
+function sourceLabel(s) {
+    return s?.source?.label || kHz(s?.fs_in);
+}
+
+/** True when the session's source is DSD (native or DoP). */
+function isDsdSource(s) {
+    return Boolean(s?.source && s.source.kind !== "pcm");
+}
+
 /** Seconds -> "3 d 4 h", "2 h 05 m", "4 m", "12 s". */
 function fmtDuration(s) {
     s = Math.max(0, Math.round(s));
@@ -97,4 +108,4 @@ function median(arr) {
     return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
-module.exports = { kHz, fmtDuration, fmtTime, sanitizeName, sparkline, atomicWrite, shortKey, median };
+module.exports = { kHz, sourceLabel, isDsdSource, fmtDuration, fmtTime, sanitizeName, sparkline, atomicWrite, shortKey, median };

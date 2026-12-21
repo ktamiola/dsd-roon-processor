@@ -479,10 +479,14 @@
     }
     const running = en.state === "running";
     const dsd = en.mode?.startsWith("dsd");
+    const src = en.source;
+    const dsdIn = Boolean(src && src.kind !== "pcm");
 
     setStage("src",
-      running ? `${kHz(en.fs_in)} PCM` : "IDLE",
-      "Roon RAAT · bit-perfect", running);
+      running ? (dsdIn ? src.label : `${kHz(en.fs_in)} PCM`) : "IDLE",
+      dsdIn
+        ? `Roon RAAT · ${src.kind === "dop" ? "DoP" : "native DSD"} · decoded to ${kHz(en.fs_in)}`
+        : "Roon RAAT · bit-perfect", running);
 
     const rcSel = en.rc_profile && en.rc_profile !== "off" && en.rc_profile !== "bypass";
     const rcOn = rcSel && !en.rc_bypass;

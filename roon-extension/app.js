@@ -26,7 +26,7 @@ const { buildLayout } = require("./lib/layout");
 const { Importer } = require("./lib/importer");
 const { Stats } = require("./lib/stats");
 const { startDashboard } = require("./lib/dashboard");
-const { kHz, fmtDuration, sanitizeName } = require("./lib/util");
+const { kHz, sourceLabel, fmtDuration, sanitizeName } = require("./lib/util");
 
 const SOCKET = process.env.DSD_ENGINE_SOCKET || "/run/dsd-engine/control.sock";
 const DASHBOARD_PORT = Number(process.env.DASHBOARD_PORT || 8088);
@@ -428,7 +428,7 @@ function describe(st) {
         `PCM ${kHz(st.out_rate)}`;
     const mod = st.mode.startsWith("dsd") ? ` | ${st.modulator}` : "";
     const speed = st.processing_speed != null ? ` | ${st.processing_speed}x` : "";
-    return `${kHz(st.fs_in)} -> ${out} | ${st.filter}${mod} | ${rc}${speed} | ${health}`;
+    return `${sourceLabel(st)} -> ${out} | ${st.filter}${mod} | ${rc}${speed} | ${health}`;
 }
 
 let lastLine = "";

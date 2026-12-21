@@ -13,6 +13,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(target_arch = "x86_64")]
+pub mod dsd512;
+#[cfg(target_arch = "x86_64")]
 pub mod fir512;
 #[cfg(target_arch = "x86_64")]
 pub mod hb512;
@@ -93,6 +95,20 @@ pub fn have_avx512() -> bool {
                 && std::arch::is_x86_feature_detected!("avx512bw")
                 && std::arch::is_x86_feature_detected!("fma")
         })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// AVX-512 VBMI (byte permutes across the whole vector; Ice Lake, Zen 4).
+pub fn have_avx512_vbmi() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::OnceLock;
+        static HAVE: OnceLock<bool> = OnceLock::new();
+        *HAVE.get_or_init(|| have_avx512() && std::arch::is_x86_feature_detected!("avx512vbmi"))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

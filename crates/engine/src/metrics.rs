@@ -134,11 +134,13 @@ pub struct Metrics {
     /// Queued audio (DAC buffer + output rings) in DAC frames.
     pub queued_frames: AtomicI64,
     /// Busy parts-per-million per pinned thread (EMA), indexed
-    /// [workerL, workerR, sdmL, sdmR, output]. PPM so that processing-speed
-    /// factors stay meaningful up to ~1000x realtime.
-    pub busy_ppm: [AtomicU32; 5],
+    /// [workerL, workerR, sdmL, sdmR, output, capture]. PPM so that
+    /// processing-speed factors stay meaningful up to ~1000x realtime.
+    /// The capture slot counts format conversion and DSD decoding, not the
+    /// blocking read.
+    pub busy_ppm: [AtomicU32; 6],
     /// Worst raw 0.5 s busy window since the session started (not EMA).
-    pub busy_peak_ppm: [AtomicU32; 5],
+    pub busy_peak_ppm: [AtomicU32; 6],
     pub sessions: AtomicU64,
     /// Headroom applied for the active room profile, dB*100.
     pub headroom_cdb: AtomicI64,

@@ -237,7 +237,7 @@ impl FilterStyle {
         }
     }
 
-    fn is_minimum_phase(&self) -> bool {
+    pub fn is_minimum_phase(&self) -> bool {
         matches!(self, FilterStyle::ApodizingMp | FilterStyle::Minphase)
     }
 

@@ -5,7 +5,7 @@
 // Roon re-requests the layout on every edit (dry-run save), so rows appear
 // and disappear with the selections.
 
-const { kHz, fmtDuration, fmtTime, sparkline } = require("./util");
+const { kHz, sourceLabel, isDsdSource, fmtDuration, fmtTime, sparkline } = require("./util");
 
 const FILTER_TITLES = {
     "apodizing-mp": "apodizing-mp — min phase, no pre-ringing (recommended)",
@@ -64,7 +64,7 @@ function nowLine(st, stats) {
             st.mode === "passthrough" ? `${kHz(st.out_rate)} bit-perfect` :
             `PCM ${kHz(st.out_rate)}`;
         const speed = st.processing_speed != null ? ` · ${st.processing_speed}x realtime` : "";
-        return `Now playing: ${kHz(st.fs_in)} -> ${out}${speed}${stable}`;
+        return `Now playing: ${sourceLabel(st)} -> ${out}${speed}${stable}`;
     }
     const dac = st.keep_dac_open ? "MA3 kept locked" : "MA3 released when idle";
     return `Idle · ${dac}${stable}`;
@@ -432,11 +432,13 @@ function performanceGroup(st, stats) {
     if (running) {
         const ss = st.stage_speed || {};
         const sp = st.stage_peak || {};
+        const dsdIn = isDsdSource(st);
         const stages = [
             ["front_l", "correction+upsample L"],
             ["front_r", "correction+upsample R"],
             ["back_l", st.mode?.startsWith("dsd") ? "modulator L" : "output quantizer L"],
             ["back_r", st.mode?.startsWith("dsd") ? "modulator R" : "output quantizer R"],
+            ...(dsdIn ? [["capture", "DSD decoder"]] : []),
         ];
         let bottleneck = null;
         for (const [key, name] of stages) {
@@ -450,13 +452,18 @@ function performanceGroup(st, stats) {
             )
         );
         const f = (x) => (x == null ? "—" : `${x}x`);
-        items.push(label(`Stages: front ${f(ss.front_l)} / ${f(ss.front_r)} · back ${f(ss.back_l)} / ${f(ss.back_r)} (worst ${f(sp.back_l)} / ${f(sp.back_r)})`));
-        items.push(label(`Signal: ${kHz(st.fs_in)} -> ${st.mode?.startsWith("dsd") ? st.mode.toUpperCase() : kHz(st.out_rate) + " PCM"} · buffer ${Math.round(st.queued_ms || 0)} ms · clock trim ${st.rate_shift_ppm > 0 ? "+" : ""}${st.rate_shift_ppm} ppm`));
+        const decode = dsdIn ? ` · DSD decode ${f(ss.capture)}` : "";
+        items.push(label(`Stages: front ${f(ss.front_l)} / ${f(ss.front_r)} · back ${f(ss.back_l)} / ${f(ss.back_r)} (worst ${f(sp.back_l)} / ${f(sp.back_r)})${decode}`));
+        const via = dsdIn ? ` (decoded to ${kHz(st.fs_in)})` : "";
+        items.push(label(`Signal: ${sourceLabel(st)}${via} -> ${st.mode?.startsWith("dsd") ? st.mode.toUpperCase() : kHz(st.out_rate) + " PCM"} · buffer ${Math.round(st.queued_ms || 0)} ms · clock trim ${st.rate_shift_ppm > 0 ? "+" : ""}${st.rate_shift_ppm} ppm`));
+        if (dsdIn && st.source.check) {
+            items.push(label(`DSD input: ${st.source.check}`));
+        }
     } else {
         const ls = st.last_session;
         if (ls && ls.fs_in) {
             const when = ls.ended_at ? `, ${fmtDuration(Math.floor(Date.now() / 1000) - ls.ended_at)} ago` : "";
-            items.push(label(`Idle. Last session: ${kHz(ls.fs_in)} -> ${ls.mode}${ls.duration_s != null ? `, ${fmtDuration(ls.duration_s)}` : ""}${when} (${ls.reason || "ended"})`));
+            items.push(label(`Idle. Last session: ${sourceLabel(ls)} -> ${ls.mode}${ls.duration_s != null ? `, ${fmtDuration(ls.duration_s)}` : ""}${when} (${ls.reason || "ended"})`));
         } else {
             items.push(label("Idle — play something through the Loopback zone to see live figures."));
         }

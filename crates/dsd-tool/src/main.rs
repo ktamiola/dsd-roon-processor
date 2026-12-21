@@ -101,6 +101,55 @@ enum Cmd {
         #[arg(long)]
         json_out: Option<PathBuf>,
     },
+    /// Benchmark the DSD input path (unpack, DC guard, DSD-to-PCM decimator,
+    /// then the PCM chain) per DSD rate; prints one JSON object per rate.
+    BenchDsd {
+        /// DSD rates: dsd64, dsd128, dsd256, dsd512 (comma separated).
+        #[arg(long, default_value = "dsd64,dsd128,dsd256,dsd512")]
+        rates: String,
+        /// Final decimation filter phase: minimum | linear.
+        #[arg(long, default_value = "minimum")]
+        phase: String,
+        /// Upsampling filter for the PCM chain after decimation.
+        #[arg(long, default_value = "apodizing-mp")]
+        filter: String,
+        #[arg(long, default_value_t = 4.0)]
+        seconds: f64,
+        #[arg(long, default_value_t = 5)]
+        repeat: usize,
+        /// Kernel selection: auto | scalar | exact.
+        #[arg(long, default_value = "auto")]
+        kernels: String,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+    /// Decode a DSF file to PCM (88.2 / 96 kHz, 32-bit float WAV) with the
+    /// engine's DSD-to-PCM decimator.
+    Decode {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Final decimation filter phase: minimum | linear.
+        #[arg(long, default_value = "minimum")]
+        phase: String,
+    },
+    /// Write a DSF file's audio as a raw ALSA stream for tests: native DSD
+    /// (dsd_u8, dsd_u16_le, dsd_u32_le, dsd_u32_be) or DoP (dop_s32_le).
+    /// `--reverse-words` packs words the wrong way round (checks the
+    /// engine's packing detection); `--repeat-bits N` multiplies the rate.
+    Pack {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value = "dsd_u32_le")]
+        format: String,
+        #[arg(long, default_value_t = false)]
+        reverse_words: bool,
+        #[arg(long, default_value_t = 1)]
+        repeat_bits: usize,
+    },
     /// Validate a REW profile directory.
     Filters {
         #[arg(long)]
@@ -179,6 +228,46 @@ fn build_cfg(
         pcm_mult: 8,
         conv_block: 1024,
     })
+}
+
+fn parse_phase(s: &str) -> anyhow::Result<dsp_core::dsd2pcm::DecimPhase> {
+    match s {
+        "minimum" => Ok(dsp_core::dsd2pcm::DecimPhase::Minimum),
+        "linear" => Ok(dsp_core::dsd2pcm::DecimPhase::Linear),
+        other => anyhow::bail!("bad phase {other} (minimum | linear)"),
+    }
+}
+
+fn parse_dsd_rate(s: &str) -> anyhow::Result<dsp_core::dsd2pcm::DsdRate> {
+    let mult = match s {
+        "dsd64" => 1,
+        "dsd128" => 2,
+        "dsd256" => 4,
+        "dsd512" => 8,
+        other => anyhow::bail!("bad DSD rate {other}"),
+    };
+    dsp_core::dsd2pcm::DsdRate::from_bit_rate(64 * 44_100 * mult).ok_or_else(|| anyhow::anyhow!("bad rate"))
+}
+
+/// Repeat every bit of MSB-first DSD bytes `k` times (k x the DSD rate).
+fn repeat_each_bit(bytes: &[u8], k: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() * k);
+    let (mut acc, mut nbits) = (0u8, 0);
+    for &b in bytes {
+        for p in 0..8 {
+            let bit = (b >> (7 - p)) & 1;
+            for _ in 0..k {
+                acc = (acc << 1) | bit;
+                nbits += 1;
+                if nbits == 8 {
+                    out.push(acc);
+                    acc = 0;
+                    nbits = 0;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// One rate's worth of `filters` report.
@@ -389,6 +478,136 @@ fn main() -> anyhow::Result<()> {
                 },
                 labels,
             )?;
+        }
+        Cmd::BenchDsd {
+            rates,
+            phase,
+            filter,
+            seconds,
+            repeat,
+            kernels,
+            json_out,
+        } => {
+            let km = dsp_core::simd::KernelMode::from_id(&kernels)
+                .ok_or_else(|| anyhow::anyhow!("bad kernels {kernels}"))?;
+            dsp_core::simd::set_mode(km);
+            let phase = parse_phase(&phase)?;
+            let mut reports = Vec::new();
+            for name in rates.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let rate = parse_dsd_rate(name)?;
+                let cfg = build_cfg(rate.pcm_rate(), "pcm", &filter, None, -6.0, None)?;
+                let spec = bench::BenchSpec {
+                    seconds,
+                    repeat,
+                    signal: bench::Signal::Sine,
+                    json_out: None,
+                };
+                let r = bench::run_dsd(rate, phase, &cfg, &spec)?;
+                println!("{}", serde_json::to_string_pretty(&r)?);
+                reports.push(r);
+            }
+            if let Some(p) = json_out {
+                std::fs::write(p, serde_json::to_string_pretty(&reports)?)?;
+            }
+        }
+        Cmd::Decode { input, output, phase } => {
+            let phase = parse_phase(&phase)?;
+            let (fs, l, r) = dsf::read_dsf(&input)?;
+            let rate = dsp_core::dsd2pcm::DsdRate::from_bit_rate(fs)
+                .ok_or_else(|| anyhow::anyhow!("unsupported DSD rate {fs}"))?;
+            let t0 = Instant::now();
+            let decode = |bytes: &[u8]| {
+                let mut d = dsp_core::dsd2pcm::DsdDecimator::new(
+                    rate,
+                    dsp_core::dsd2pcm::BitOrder::MsbFirst,
+                    phase,
+                );
+                let mut out = Vec::with_capacity(bytes.len() / rate.bytes_per_output() + 16);
+                for c in bytes.chunks((fs / 800) as usize) {
+                    d.process(c, &mut out);
+                }
+                out
+            };
+            let (pl, pr) = std::thread::scope(|s| {
+                let hl = s.spawn(|| decode(&l));
+                let hr = s.spawn(|| decode(&r));
+                (hl.join().unwrap(), hr.join().unwrap())
+            });
+            let dt = t0.elapsed().as_secs_f64();
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: rate.pcm_rate(),
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut w = hound::WavWriter::create(&output, spec)?;
+            for (a, b) in pl.iter().zip(pr.iter()) {
+                w.write_sample(*a as f32)?;
+                w.write_sample(*b as f32)?;
+            }
+            w.finalize()?;
+            let peak = pl.iter().chain(pr.iter()).fold(0.0f64, |m, &x| m.max(x.abs()));
+            let audio_s = l.len() as f64 * 8.0 / fs as f64;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dsd": rate.label(),
+                    "pcm_rate": rate.pcm_rate(),
+                    "seconds": audio_s,
+                    "peak_dbfs": 20.0 * peak.max(1e-12).log10(),
+                    "decode_rt": audio_s / dt,
+                }))?
+            );
+        }
+        Cmd::Pack {
+            input,
+            output,
+            format,
+            reverse_words,
+            repeat_bits,
+        } => {
+            let (fs, l, r) = dsf::read_dsf(&input)?;
+            let (l, r) = if repeat_bits > 1 {
+                (repeat_each_bit(&l, repeat_bits), repeat_each_bit(&r, repeat_bits))
+            } else {
+                (l, r)
+            };
+            let bit_rate = fs * repeat_bits as u32;
+            let (alsa, word, frame_rate) = match format.as_str() {
+                "dsd_u8" => ("DSD_U8", 1usize, bit_rate / 8),
+                "dsd_u16_le" => ("DSD_U16_LE", 2, bit_rate / 16),
+                "dsd_u32_le" => ("DSD_U32_LE", 4, bit_rate / 32),
+                "dsd_u32_be" => ("DSD_U32_BE", 4, bit_rate / 32),
+                "dop_s32_le" => ("S32_LE", 2, bit_rate / 16),
+                other => anyhow::bail!("unknown format {other}"),
+            };
+            let n = l.len().min(r.len()) / word * word;
+            let mut raw = Vec::with_capacity(n * 4);
+            let mut marker = 0x05u8;
+            for w in 0..n / word {
+                for ch in [&l, &r] {
+                    let b = &ch[w * word..(w + 1) * word];
+                    match format.as_str() {
+                        "dop_s32_le" => {
+                            raw.extend_from_slice(&[0x00, b[1], b[0], marker]);
+                        }
+                        "dsd_u32_be" if !reverse_words => raw.extend_from_slice(b),
+                        "dsd_u32_be" => raw.extend(b.iter().rev()),
+                        // LE words: oldest byte most significant (highest address).
+                        _ if reverse_words => raw.extend_from_slice(b),
+                        _ => raw.extend(b.iter().rev()),
+                    }
+                }
+                marker = if marker == 0x05 { 0xFA } else { 0x05 };
+            }
+            std::fs::write(&output, &raw)?;
+            println!(
+                "{} frames of {alsa} at {frame_rate} Hz ({} bit rate, words {}): aplay -t raw -f {alsa} -r {frame_rate} -c 2 {}",
+                raw.len() / (2 * if format == "dop_s32_le" { 4 } else { word }),
+                bit_rate,
+                if reverse_words { "reversed" } else { "ALSA order" },
+                output.display()
+            );
         }
         Cmd::Filters {
             profile,

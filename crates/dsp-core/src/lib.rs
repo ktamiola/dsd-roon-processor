@@ -8,6 +8,8 @@ pub mod convolution;
 pub mod declick;
 pub mod dither;
 pub mod dop;
+pub mod dsd2pcm;
+pub mod dsd_input;
 pub mod filter_design;
 pub mod fir;
 pub mod halfband;

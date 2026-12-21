@@ -96,6 +96,44 @@ fn halfband_bitexact_all_stages() {
     }
 }
 
+/// DSD-to-PCM decimator: byte-table stage (integer, padded-row vpaddq) and
+/// the x2 decimators (FMA lanes) against the scalar reference, every rate
+/// and phase, with idle and DC runs mixed into random bytes.
+#[test]
+fn dsd_decimator_bitexact_all_rates() {
+    use dsp_core::dsd2pcm::{BitOrder, DecimPhase, DsdDecimator, DsdRate};
+    if !dsp_core::simd::have_avx512() {
+        eprintln!("skipped: no AVX-512 on this machine");
+        return;
+    }
+    for rate in [2_822_400u32, 5_644_800, 11_289_600, 22_579_200, 3_072_000, 24_576_000] {
+        let r = DsdRate::from_bit_rate(rate).unwrap();
+        for phase in [DecimPhase::Linear, DecimPhase::Minimum] {
+            for bits in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
+                let mut simd = DsdDecimator::new(r, bits, phase);
+                simd.force_kernel(true);
+                let mut scal = DsdDecimator::new(r, bits, phase);
+                scal.force_kernel(false);
+                let mut seed = rate as u64 ^ 0xa5a5;
+                let (mut oa, mut ob) = (Vec::new(), Vec::new());
+                for (it, &chunk) in chunk_pattern().iter().cycle().take(60).enumerate() {
+                    let bytes: Vec<u8> = (0..chunk * r.mult as usize * 3)
+                        .map(|_| match it % 9 {
+                            4 => 0x69,
+                            7 => 0x00,
+                            _ => (lcg(&mut seed).to_bits() >> 40) as u8,
+                        })
+                        .collect();
+                    simd.process(&bytes, &mut oa);
+                    scal.process(&bytes, &mut ob);
+                }
+                assert!(oa.len() > 1000);
+                compare_streams(&format!("dsd decimator {} {phase:?} {bits:?}", r.label()), &oa, &ob);
+            }
+        }
+    }
+}
+
 fn order7_def() -> ModulatorDef {
     // crfb7 DSD64 sections (same values as modulators/crfb7.toml).
     let sections = vec![

@@ -5,6 +5,7 @@
 
 use crate::clock::{self, ClockTrim};
 use crate::config::Config;
+use crate::input::{InputKind, InputSpec};
 use crate::loopback::{CaptureFormat, LoopbackCtl};
 use crate::metrics::{BusyMeter, Metrics};
 use crate::rt;
@@ -12,12 +13,73 @@ use alsa::pcm::{Access, Format, HwParams, PCM};
 use alsa::{Direction, ValueOr};
 use dsp_core::declick::Declicker;
 use dsp_core::dop::DopPacker;
+use dsp_core::dsd2pcm::{BitOrder, DecimPhase};
+use dsp_core::dsd_input::{Confirmation, DopContainer, DopWatch, DsdStereoDecoder, DOP_DETECT_FRAMES};
 use dsp_core::pipeline::{BackChain, ChainConfig, FrontChain, OutputMode};
 use rtrb::{Consumer, Producer, RingBuffer};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Result of the native-DSD packing check, packed into one atomic for the
+/// supervisor: state in bits 0..8, packing in 8..16, margin (0.1 dB) above.
+pub mod check {
+    use super::*;
+    pub const NONE: u64 = 0;
+    pub const PENDING: u64 = 1;
+    pub const CONFIRMED: u64 = 2;
+    pub const ASSUMED: u64 = 3;
+
+    pub fn encode(c: &Confirmation) -> u64 {
+        let state = if c.assumed { ASSUMED } else { CONFIRMED };
+        let packing = c.packing.reversed_words as u64 | ((c.packing.bits == BitOrder::LsbFirst) as u64) << 1;
+        let margin = if c.margin_db.is_finite() {
+            (c.margin_db * 10.0).round().clamp(0.0, 65_534.0) as u64
+        } else {
+            65_535
+        };
+        state | packing << 8 | margin << 16
+    }
+
+    /// (state, ALSA packing?, description) for a value from `encode`.
+    pub fn describe(v: u64, format: &str) -> (u64, bool, String) {
+        let state = v & 0xFF;
+        let reversed = (v >> 8) & 1 == 1;
+        let lsb = (v >> 9) & 1 == 1;
+        let margin = (v >> 16) & 0xFFFF;
+        let order = match (reversed, lsb) {
+            (false, false) => "ALSA order",
+            (true, false) => "reversed byte order",
+            (false, true) => "LSB-first bits",
+            (true, true) => "reversed bytes, LSB-first bits",
+        };
+        let alsa = !reversed && !lsb;
+        let text = match state {
+            CONFIRMED if margin == 65_535 => format!("{format} in {order}"),
+            CONFIRMED => format!(
+                "{format} in {order} (other packings {:.0} dB noisier)",
+                margin as f64 / 10.0
+            ),
+            ASSUMED => format!("{format}: no packing stood out after 0.5 s of audio; assuming ALSA order"),
+            PENDING => "waiting for audio to confirm the packing".into(),
+            _ => String::new(),
+        };
+        (state, alsa, text)
+    }
+}
+
+/// Flags the capture thread raises for the supervisor.
+#[derive(Default)]
+pub struct CaptureFlags {
+    /// DoP markers appeared in a PCM stream (rebuild as DSD).
+    pub dop_seen: AtomicBool,
+    /// A DoP stream stopped carrying markers (rebuild as PCM).
+    pub dop_lost: AtomicBool,
+    /// Native-DSD packing check (see `check`).
+    pub check: AtomicU64,
+}
 
 pub enum OutputStream {
     Dsd { l: Consumer<u8>, r: Consumer<u8> },
@@ -64,12 +126,97 @@ pub fn spawn_output(
 }
 
 struct Dac {
-    pcm: PCM,
+    sink: Sink,
     rate: u32,
     period: usize,
 }
 
+enum Sink {
+    Alsa(PCM),
+    /// `playback = "file:<path>"`: raw S32_LE frames written in real time
+    /// (silent end-to-end tests on a spare loopback cable).
+    File(FileSink),
+}
+
+struct FileSink {
+    w: std::io::BufWriter<std::fs::File>,
+    t0: Instant,
+    written: u64,
+    /// Frames the sink may run ahead of real time, like a DAC buffer.
+    buffer: u64,
+}
+
+impl FileSink {
+    fn played(&self, rate: u32) -> u64 {
+        (self.t0.elapsed().as_secs_f64() * rate as f64) as u64
+    }
+}
+
+impl Dac {
+    /// Frames queued ahead of the converter.
+    fn delay(&self) -> i64 {
+        match &self.sink {
+            Sink::Alsa(pcm) => pcm.delay().unwrap_or(0).max(0),
+            Sink::File(f) => f.written.saturating_sub(f.played(self.rate)).min(f.buffer) as i64,
+        }
+    }
+
+    /// Write interleaved frames, blocking like a full DAC buffer. Returns
+    /// true when the device must be reopened.
+    fn write(&mut self, buf: &[i32], metrics: &Metrics) -> bool {
+        let rate = self.rate;
+        match &mut self.sink {
+            Sink::Alsa(pcm) => match pcm.io_i32() {
+                Ok(io) => {
+                    if let Err(e) = io.writei(buf) {
+                        metrics.out_xruns.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!("DAC write error ({e}); recovering");
+                        if pcm.try_recover(e, true).is_err() {
+                            tracing::error!("DAC recover failed; reopening");
+                            return true;
+                        }
+                    }
+                    false
+                }
+                Err(e) => {
+                    tracing::error!("DAC io: {e}");
+                    true
+                }
+            },
+            Sink::File(f) => {
+                let bytes: Vec<u8> = buf.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if let Err(e) = f.w.write_all(&bytes) {
+                    tracing::error!("file sink: {e}");
+                    return true;
+                }
+                f.written += (buf.len() / 2) as u64;
+                let ahead = f.written.saturating_sub(f.played(rate));
+                if ahead > f.buffer {
+                    std::thread::sleep(Duration::from_secs_f64((ahead - f.buffer) as f64 / rate as f64));
+                }
+                false
+            }
+        }
+    }
+}
+
 fn open_dac(cfg: &Config, rate: u32) -> anyhow::Result<Dac> {
+    if let Some(path) = cfg.devices.playback.strip_prefix("file:") {
+        let period = cfg.alsa.out_period_frames as usize;
+        let buffer = (period * cfg.alsa.out_periods as usize) as u64;
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        tracing::info!("DAC open: file sink {path}, {rate} Hz S32_LE, period {period}, buffer {buffer}");
+        return Ok(Dac {
+            sink: Sink::File(FileSink {
+                w: std::io::BufWriter::with_capacity(1 << 20, f),
+                t0: Instant::now(),
+                written: 0,
+                buffer,
+            }),
+            rate,
+            period,
+        });
+    }
     let pcm = PCM::new(&cfg.devices.playback, Direction::Playback, false)?;
     let period;
     let buffer;
@@ -91,7 +238,11 @@ fn open_dac(cfg: &Config, rate: u32) -> anyhow::Result<Dac> {
         pcm.sw_params(&swp)?;
     }
     tracing::info!("DAC open: {rate} Hz S32_LE, period {period}, buffer {buffer}");
-    Ok(Dac { pcm, rate, period })
+    Ok(Dac {
+        sink: Sink::Alsa(pcm),
+        rate,
+        period,
+    })
 }
 
 /// Silence the DAC plays after it (re)opens before a stream may start: the
@@ -103,8 +254,15 @@ const RESYNC_MS: usize = 100;
 /// mid-waveform.
 fn close_dac(dac: &mut Option<Dac>) {
     if let Some(d) = dac.take() {
-        if let Err(e) = d.pcm.drain() {
-            tracing::debug!("DAC drain before close: {e}");
+        match d.sink {
+            Sink::Alsa(pcm) => {
+                if let Err(e) = pcm.drain() {
+                    tracing::debug!("DAC drain before close: {e}");
+                }
+            }
+            Sink::File(mut f) => {
+                let _ = f.w.flush();
+            }
         }
     }
 }
@@ -253,8 +411,10 @@ fn output_main(
                 }
             }
         }
-        let d = dac.as_ref().unwrap();
-        let period = d.period;
+        let (period, dac_rate) = {
+            let d = dac.as_ref().unwrap();
+            (d.period, d.rate)
+        };
         let dop_now = active.as_ref().map(|s| s.dop).unwrap_or(idle_dop);
 
         // Figure out how many frames are ready from the session rings.
@@ -304,7 +464,7 @@ fn output_main(
             }
 
             // Clock trim: queued audio = rings + DAC fill.
-            let dac_delay = d.pcm.delay().unwrap_or(0).max(0) as f64;
+            let dac_delay = dac.as_ref().unwrap().delay() as f64;
             let queued = avail_frames as f64 + dac_delay;
             metrics
                 .queued_frames
@@ -315,7 +475,7 @@ fn output_main(
                     last_dropouts = now_dropouts;
                     trim.rebase();
                 }
-                let queued_ms = queued * 1000.0 / d.rate as f64;
+                let queued_ms = queued * 1000.0 / dac_rate as f64;
                 if let Some(shift) = trim.sample(queued_ms, Instant::now()) {
                     set_rate_shift(ctl.as_ref(), &metrics, shift);
                 }
@@ -345,26 +505,7 @@ fn output_main(
         busy.add_busy(t0.elapsed());
         busy.maybe_publish(&metrics);
 
-        let mut need_reopen = false;
-        {
-            let d = dac.as_ref().unwrap();
-            match d.pcm.io_i32() {
-                Ok(io) => {
-                    if let Err(e) = io.writei(&frame_buf) {
-                        metrics.out_xruns.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!("DAC write error ({e}); recovering");
-                        if d.pcm.try_recover(e, true).is_err() {
-                            tracing::error!("DAC recover failed; reopening");
-                            need_reopen = true;
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("DAC io: {e}");
-                    need_reopen = true;
-                }
-            }
-        }
+        let need_reopen = dac.as_mut().unwrap().write(&frame_buf, &metrics);
         if need_reopen {
             dac = None;
             trim.rebase();
@@ -394,10 +535,14 @@ fn pop_i32(c: &mut Consumer<i32>, n: usize, out: &mut Vec<i32>) {
 
 /// A live capture/processing session.
 pub struct Session {
+    pub input: InputSpec,
+    /// Rate of the PCM entering the DSP chain (the source rate for PCM, the
+    /// decimator's output for DSD).
     pub fs_in: u32,
     pub mode: OutputMode,
     stop: Arc<AtomicBool>,
     pub failed: Arc<AtomicBool>,
+    pub flags: Arc<CaptureFlags>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -416,14 +561,17 @@ impl Session {
         cfg: &Arc<Config>,
         metrics: &Arc<Metrics>,
         chain_cfg: ChainConfig,
-        capture_format: CaptureFormat,
+        input: InputSpec,
+        phase: DecimPhase,
         output_tx: &mpsc::Sender<OutputMsg>,
     ) -> anyhow::Result<Session> {
         let fs_in = chain_cfg.fs_in;
+        debug_assert_eq!(fs_in, input.chain_rate());
         let mode = chain_cfg.mode;
         tracing::info!("kernels: {}", dsp_core::simd::description());
         let stop = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
+        let flags = Arc::new(CaptureFlags::default());
 
         // Rings: capture -> worker (f64), worker -> sdm (f64 at mid rate),
         // sdm -> output (DSD bytes or PCM i32).
@@ -498,12 +646,14 @@ impl Session {
             );
         }
 
-        // Capture thread.
+        // Capture thread (also decodes DSD: about 1% of the io core per
+        // channel at DSD512 with the AVX-512 kernels).
         {
             let cfg2 = cfg.clone();
             let metrics = metrics.clone();
             let stop = stop.clone();
             let failed = failed.clone();
+            let flags = flags.clone();
             threads.push(
                 std::thread::Builder::new()
                     .name("capture".into())
@@ -511,13 +661,15 @@ impl Session {
                         rt::setup_thread("capture", Some(cfg2.threads.io_core), cfg2.threads.rt.then_some(72));
                         if let Err(e) = capture_thread(
                             &cfg2,
+                            input,
                             fs_in,
-                            capture_format,
+                            phase,
                             !passthrough,
                             cap_pl,
                             cap_pr,
                             &stop,
                             &metrics,
+                            &flags,
                         ) {
                             tracing::warn!("capture ended: {e}");
                             failed.store(true, Ordering::Relaxed);
@@ -544,10 +696,12 @@ impl Session {
         );
 
         Ok(Session {
+            input,
             fs_in,
             mode,
             stop,
             failed,
+            flags,
             threads,
         })
     }
@@ -564,24 +718,37 @@ impl Session {
     }
 }
 
+/// How the capture thread turns raw frames into the chain's PCM.
+enum Decoder {
+    /// PCM; 24/32-bit streams are watched for DoP markers.
+    Pcm {
+        format: CaptureFormat,
+        dop: Option<DopWatch>,
+    },
+    Dsd(Box<DsdStereoDecoder>),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_thread(
     cfg: &Config,
-    rate: u32,
-    format: CaptureFormat,
+    input: InputSpec,
+    chain_rate: u32,
+    phase: DecimPhase,
     declick_gaps: bool,
     mut prod_l: Producer<f64>,
     mut prod_r: Producer<f64>,
     stop: &AtomicBool,
     metrics: &Metrics,
+    flags: &CaptureFlags,
 ) -> anyhow::Result<()> {
+    let rate = input.frame_rate;
     let pcm = PCM::new(&cfg.devices.capture, Direction::Capture, false)?;
     let period_frames;
     {
         let hwp = HwParams::any(&pcm)?;
         hwp.set_channels(2)?;
         hwp.set_rate(rate, ValueOr::Nearest)?;
-        hwp.set_format(format.alsa_format())?;
+        hwp.set_format(input.alsa_format())?;
         hwp.set_access(Access::RWInterleaved)?;
         let want = (rate as u64 * cfg.alsa.in_period_ms as u64 / 1000) as i64;
         hwp.set_period_size_near(want, ValueOr::Nearest)?;
@@ -591,29 +758,45 @@ fn capture_thread(
     }
     pcm.start()?;
     tracing::info!(
-        "capture open: {rate} Hz {} 2ch, period {period_frames}",
-        format.name()
+        "capture open: {rate} Hz {} 2ch, period {period_frames} ({})",
+        input.format_name(),
+        input.label()
     );
 
-    let mut raw_i32 = vec![0i32; period_frames * 2];
-    let mut raw_i16 = vec![0i16; period_frames * 2];
-    let mut raw_f32 = vec![0f32; period_frames * 2];
+    let mut decoder = match input.kind {
+        InputKind::Pcm(format) => Decoder::Pcm {
+            format,
+            dop: DopContainer::from_alsa(input.ctl_format).map(DopWatch::new),
+        },
+        InputKind::Native(n) => {
+            flags.check.store(check::PENDING, Ordering::Relaxed);
+            Decoder::Dsd(Box::new(
+                DsdStereoDecoder::native(n, rate, phase).ok_or_else(|| anyhow::anyhow!("no DSD decoder for {}", input.label()))?,
+            ))
+        }
+        InputKind::Dop(_, c) => Decoder::Dsd(Box::new(
+            DsdStereoDecoder::dop(c, rate, phase).ok_or_else(|| anyhow::anyhow!("no DoP decoder for {}", input.label()))?,
+        )),
+    };
+    let frame_bytes = input.frame_bytes();
+    // A DoP stream counts as ended after 10 ms of non-zero frames without
+    // markers (PCM music); digital silence and short glitches decode as DSD
+    // silence instead of rebuilding the session.
+    let dop_lost_frames = (rate / 100) as usize;
+    let mut raw = vec![0u8; period_frames * frame_bytes];
     // Session fade-in/out, plus fades around Roon's seek/skip silence.
-    let mut declick = Declicker::new(rate, declick_gaps);
-    let mut l = Vec::with_capacity(period_frames.max(declick.latency()));
-    let mut r = Vec::with_capacity(period_frames.max(declick.latency()));
+    let mut declick = Declicker::new(chain_rate, declick_gaps);
+    let block = (period_frames * chain_rate as usize / rate as usize + 8).max(declick.latency());
+    let mut l = Vec::with_capacity(block);
+    let mut r = Vec::with_capacity(block);
+    let mut busy = BusyMeter::new(5);
+    let io = pcm.io_bytes();
 
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        let res = match format {
-            CaptureFormat::S16le => pcm.io_i16().and_then(|io| io.readi(&mut raw_i16)),
-            CaptureFormat::S24le | CaptureFormat::S32le => {
-                pcm.io_i32().and_then(|io| io.readi(&mut raw_i32))
-            }
-            CaptureFormat::FloatLe => pcm.io_f32().and_then(|io| io.readi(&mut raw_f32)),
-        };
+        let res = io.readi(&mut raw);
         let frames = match res {
             Ok(n) => n,
             Err(e) if e.errno() == libc::EPIPE => {
@@ -631,34 +814,37 @@ fn capture_thread(
         if frames == 0 {
             continue;
         }
+        let t0 = Instant::now();
+        let bytes = &mut raw[..frames * frame_bytes];
 
         l.clear();
         r.clear();
-        match format {
-            CaptureFormat::S16le => {
-                for f in 0..frames {
-                    l.push(raw_i16[2 * f] as f64 / 32768.0);
-                    r.push(raw_i16[2 * f + 1] as f64 / 32768.0);
+        match &mut decoder {
+            Decoder::Pcm { format, dop } => {
+                // Roon set to DoP for this zone: the frames are DSD, never
+                // play them as PCM (the watch mutes them) and rebuild the
+                // session as a DSD one.
+                if let Some(w) = dop {
+                    if w.scan(bytes) {
+                        flags.dop_seen.store(true, Ordering::Relaxed);
+                        break Err(anyhow::anyhow!("DoP markers in the PCM stream"));
+                    }
+                }
+                format.to_f64(bytes, &mut l, &mut r);
+            }
+            Decoder::Dsd(dec) => {
+                let rep = dec.decode(bytes, &mut l, &mut r);
+                if let Some(c) = rep.confirmed {
+                    flags.check.store(check::encode(&c), Ordering::Relaxed);
+                }
+                if rep.dop_bad_run >= dop_lost_frames.max(DOP_DETECT_FRAMES) {
+                    flags.dop_lost.store(true, Ordering::Relaxed);
+                    break Err(anyhow::anyhow!("DoP markers stopped"));
                 }
             }
-            CaptureFormat::S24le => {
-                for f in 0..frames {
-                    l.push(raw_i32[2 * f] as f64 / 8_388_608.0);
-                    r.push(raw_i32[2 * f + 1] as f64 / 8_388_608.0);
-                }
-            }
-            CaptureFormat::S32le => {
-                for f in 0..frames {
-                    l.push(raw_i32[2 * f] as f64 / 2_147_483_648.0);
-                    r.push(raw_i32[2 * f + 1] as f64 / 2_147_483_648.0);
-                }
-            }
-            CaptureFormat::FloatLe => {
-                for f in 0..frames {
-                    l.push(raw_f32[2 * f] as f64);
-                    r.push(raw_f32[2 * f + 1] as f64);
-                }
-            }
+        }
+        if l.is_empty() {
+            continue;
         }
 
         let gaps_before = declick.gaps();
@@ -674,11 +860,11 @@ fn capture_thread(
             let mut mx_l = f64::NEG_INFINITY;
             let mut mn_r = f64::INFINITY;
             let mut mx_r = f64::NEG_INFINITY;
-            for i in 0..frames {
-                mn_l = mn_l.min(l[i]);
-                mx_l = mx_l.max(l[i]);
-                mn_r = mn_r.min(r[i]);
-                mx_r = mx_r.max(r[i]);
+            for (a, b) in l.iter().zip(r.iter()) {
+                mn_l = mn_l.min(*a);
+                mx_l = mx_l.max(*a);
+                mn_r = mn_r.min(*b);
+                mx_r = mx_r.max(*b);
             }
             metrics
                 .levels
@@ -687,6 +873,8 @@ fn capture_thread(
 
         push_f64(&mut prod_l, &l, metrics);
         push_f64(&mut prod_r, &r, metrics);
+        busy.add_busy(t0.elapsed());
+        busy.maybe_publish(metrics);
     };
 
     l.clear();

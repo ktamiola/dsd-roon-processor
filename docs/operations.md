@@ -1,7 +1,9 @@
 # Operations
 
 Installing, building, deploying and poking at the engine. The DSP itself is
-described in [how-it-works.md](how-it-works.md).
+described in [how-it-works.md](how-it-works.md); the step-by-step install
+and configuration guide (requirements, setup, configuration reference,
+troubleshooting) is [installation.md](installation.md).
 
 ## Components
 

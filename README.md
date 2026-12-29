@@ -181,6 +181,10 @@ Rollback is one command: `sudo systemctl stop dsd-engine` frees the DAC
 within a second; re-enable the direct zone in Roon and you are back where
 you started.
 
+The extensive guide — requirements, what the setup does step by step, every
+configuration option, the import workflow, upgrades and troubleshooting —
+is [docs/installation.md](docs/installation.md).
+
 ## What you see in Roon afterwards
 
 The extension's status line is a one-line health report, always visible
@@ -200,6 +204,9 @@ survives restarts.
 
 ## For the technically curious
 
+- [docs/installation.md](docs/installation.md) — the extensive install and
+  configuration guide: requirements, the DAC setup, every configuration
+  key, room-correction import, upgrades, rollback and troubleshooting.
 - [docs/how-it-works.md](docs/how-it-works.md) — the DSP chain in detail:
   filter and modulator design, the DSD decoder and its safety checks,
   click-free seeks, the loopback-timer and clock-trim war stories, and the

@@ -60,9 +60,10 @@ fi
 
 # ------------------------------------------------------------- pick a DAC
 say "=== DACs on this machine"
-declare -a IDS DESCS
+IDS=(); DESCS=()
 while IFS= read -r line; do
-    n="${line%%:*}"; n="${n// /}"
+    # " 0 [Standa         ]: USB-Audio - ..." -> card number "0"
+    n="${line%%\[*}"; n="${n// /}"
     id=$(cat "/proc/asound/card$n/id" 2>/dev/null) || continue
     [ "$id" = "Loopback" ] && continue
     # Playback-capable cards only.
@@ -91,7 +92,7 @@ case "$DAC_ARG" in
         fi
         ;;
     *)
-        for id in "${IDS[@]}"; do
+        for id in ${IDS[@]+"${IDS[@]}"}; do
             if [ "$id" = "$DAC_ARG" ]; then DEVICE="hw:CARD=$id,DEV=0"; fi
         done
         [ -n "$DEVICE" ] || { say "--dac $DAC_ARG matches no playback card id"; exit 2; }
